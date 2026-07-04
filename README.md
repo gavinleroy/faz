@@ -122,6 +122,28 @@ nix develop -c faz
 
 Everything — the watch command, its toolchain, faz's version — is pinned by the flake lock; there is no runtime configuration, discovery, or setup. For uses outside a dev shell (`nix run`, CI), the lower-level `buildFazProject { watcher, environment, name }` returns the wrapped `faz` binary directly.
 
+**GitHub enforcement** ships the same way. GitHub only runs workflows committed at `.github/workflows/`, so the "Nix way" is materialization: faz exports a `shellHook` snippet that plants everything the first time anyone enters the shell. `shellHook` is an ordinary `mkShell` argument, so `mkFazShell`'s contract is untouched:
+
+```nix
+devShells.${sys}.default = faz.lib.${sys}.mkFazShell {
+  name = "my-project";
+  watcher = "cargo watch -x check";
+  shellHook = faz.lib.${sys}.installGithubActions;
+};
+```
+
+Three files appear, each with a commit reminder (re-entries are silent; locally edited copies are never overwritten, you get a drift note instead):
+
+- **`.github/workflows/faz-review-bot.yml`** — on `review-*` PRs, everyone `faz status` names is requested as a reviewer (the PR author filtered out; non-collaborators get an @-mention comment instead).
+- **`.github/workflows/faz-gate.yml`** — every PR runs `faz status`; open `CR`s or orphan `XCR`s are a red X. `CR-soon`/`CR-later` never block.
+- **`.github/faz-ruleset.json`** — workflows can't *prevent* pushes, so direct-push protection is a repository ruleset targeting the default branch (whatever its name): changes must arrive as PRs and `faz-gate` must be green. Applying it needs admin rights exactly once; the installer prints the command:
+
+```sh
+gh api repos/{owner}/{repo}/rulesets --method POST --input .github/faz-ruleset.json
+```
+
+The raw templates are also exported (`reviewBotWorkflow`, `fazGateWorkflow`, `fazRuleset`) if you'd rather copy by hand.
+
 Per-person preferences stay out of the shared config: `FAZ_USER` overrides your identity (see [Who You Are](#who-you-are)), and `FAZ_THEME` — or the in-app picker (`t`) — sets the color theme.
 
 ## Nice to Haves
