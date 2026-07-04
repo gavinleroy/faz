@@ -136,13 +136,13 @@ Three files appear, each with a commit reminder (re-entries are silent; locally 
 
 - **`.github/workflows/faz-review-bot.yml`** — on `review-*` PRs, everyone `faz status` names is requested as a reviewer (the PR author filtered out; non-collaborators get an @-mention comment instead).
 - **`.github/workflows/faz-gate.yml`** — every PR runs `faz status`; open `CR`s or orphan `XCR`s are a red X. `CR-soon`/`CR-later` never block.
-- **`.github/faz-ruleset.json`** — workflows can't *prevent* pushes, so direct-push protection is a repository ruleset targeting the default branch (whatever its name): changes must arrive as PRs and `faz-gate` must be green. Applying it needs admin rights exactly once; the installer prints the command:
+- **`.github/faz-ruleset.json`** — workflows can't *prevent* pushes, so direct-push protection is a repository ruleset targeting the default branch (whatever its name): changes must arrive as PRs and `faz-gate` must be green. Nobody applies it by hand: the hook retries on every shell entry and succeeds the first time an entrant has all three of a GitHub remote, a `gh` login, and admin rights — anything missing is skipped silently until next time. Success is stamped per-clone in `.git/`, after which entries make no network calls. If the API refuses (usually: you're not an admin), the hook prints the manual fallback:
 
 ```sh
 gh api repos/{owner}/{repo}/rulesets --method POST --input .github/faz-ruleset.json
 ```
 
-The raw templates are also exported (`reviewBotWorkflow`, `fazGateWorkflow`, `fazRuleset`) if you'd rather copy by hand.
+The raw templates are also exported (`reviewBotWorkflow`, `fazGateWorkflow`, `fazRuleset`) if you'd rather copy by hand — they live as plain files under [`gh/`](gh/) in the faz repo.
 
 Per-person preferences stay out of the shared config: `FAZ_USER` overrides your identity (see [Who You Are](#who-you-are)), and `FAZ_THEME` — or the in-app picker (`t`) — sets the color theme.
 

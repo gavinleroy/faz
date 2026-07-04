@@ -1,0 +1,35 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  # Unit tests: `nix flake check` builds faz, and buildRustPackage runs
+  # `cargo test` in its check phase.
+  tests:
+    name: tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: DeterminateSystems/nix-installer-action@v16
+      - uses: DeterminateSystems/magic-nix-cache-action@v8
+      - name: build + cargo test
+        run: nix flake check -L
+
+  # The consumer pipeline, end to end: a scratch project takes faz as a
+  # flake input, mkFazShell materializes the GitHub enforcement files on
+  # entry, `faz status` gates on CRs, and the ruleset auto-apply hook is
+  # exercised against a stubbed gh.
+  pipeline:
+    name: pipeline
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: DeterminateSystems/nix-installer-action@v16
+      - uses: DeterminateSystems/magic-nix-cache-action@v8
+      - name: consumer project pipeline
+        run: ci/pipeline.sh

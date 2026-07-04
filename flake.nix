@@ -110,131 +110,42 @@
           in
           pkgs.mkShell (shellArgs // { packages = (args.packages or [ ]) ++ [ faz ]; });
 
-        # The faz GitHub bot as a committable artifact: on review-branch PRs,
-        # everyone `faz status` says has actions to take gets requested as a
-        # reviewer (or @-mentioned when they can't be). Note ''${{ ... }}
-        # escapes Nix interpolation; the file contains literal ${{ ... }}.
-        reviewBotWorkflow = pkgs.writeText "faz-review-bot.yml" ''
-          name: faz review bot
-          on:
-            pull_request:
-              types: [opened, reopened]
-
-          permissions:
-            pull-requests: write
-            contents: read
-
-          jobs:
-            request-reviewers:
-              if: startsWith(github.head_ref, 'review-')
-              runs-on: ubuntu-latest
-              steps:
-                - uses: actions/checkout@v4
-                - uses: DeterminateSystems/nix-installer-action@v16
-                - uses: DeterminateSystems/magic-nix-cache-action@v8
-                - name: who has actions to take
-                  id: faz
-                  run: |
-                    nix develop -c faz status --json | tee status.json || true
-                    echo "users=$(jq -r '.actions | keys | join(",")' status.json)" >> "$GITHUB_OUTPUT"
-                - name: request reviews
-                  if: steps.faz.outputs.users
-                  env:
-                    GH_TOKEN: ''${{ github.token }}
-                    AUTHOR: ''${{ github.event.pull_request.user.login }}
-                  run: |
-                    users=$(tr ',' '\n' <<<"''${{ steps.faz.outputs.users }}" | grep -vix "$AUTHOR" | paste -sd, -)
-                    if [ -n "$users" ]; then
-                      gh pr edit ''${{ github.event.pull_request.number }} --add-reviewer "$users" \
-                        || gh pr comment ''${{ github.event.pull_request.number }} \
-                             --body "faz: action needed from $(sed 's/[^,]*/@&/g' <<<"$users")"
-                    fi
-          '';
-
-        # The merge gate: every PR runs `faz status`; exit 1 (open CRs or
-        # orphan XCRs) is a red X. CR-soon/CR-later never block, by design.
-        fazGateWorkflow = pkgs.writeText "faz-gate.yml" ''
-          name: faz gate
-          on:
-            pull_request:
-
-          permissions:
-            contents: read
-
-          jobs:
-            faz-gate:
-              name: faz-gate
-              runs-on: ubuntu-latest
-              steps:
-                - uses: actions/checkout@v4
-                - uses: DeterminateSystems/nix-installer-action@v16
-                - uses: DeterminateSystems/magic-nix-cache-action@v8
-                - name: no open reviews may merge
-                  run: nix develop -c faz status
-        '';
-
-        # Workflows cannot *prevent* pushes — that is a repository ruleset,
-        # applied once via the API (the installer prints the command). This
-        # targets the default branch whatever its name: changes arrive as
-        # PRs, and the faz-gate check must be green.
-        fazRuleset = pkgs.writeText "faz-ruleset.json" (
-          builtins.toJSON {
-            name = "faz: no direct pushes, no open reviews";
-            target = "branch";
-            enforcement = "active";
-            conditions.ref_name = {
-              include = [ "~DEFAULT_BRANCH" ];
-              exclude = [ ];
-            };
-            rules = [
-              { type = "deletion"; }
-              { type = "non_fast_forward"; }
-              {
-                type = "pull_request";
-                parameters = {
-                  required_approving_review_count = 0;
-                  dismiss_stale_reviews_on_push = false;
-                  require_code_owner_review = false;
-                  require_last_push_approval = false;
-                  required_review_thread_resolution = false;
-                };
-              }
-              {
-                type = "required_status_checks";
-                parameters = {
-                  strict_required_status_checks_policy = false;
-                  required_status_checks = [ { context = "faz-gate"; } ];
-                };
-              }
-            ];
-          }
+        # The GitHub enforcement artifacts are concrete files in gh/ — real
+        # YAML, JSON, and shell, editable and lintable as themselves, with
+        # no Nix string escaping. The flake only lifts them into the store
+        # (and splices store paths into the shellHook below).
+        #
+        #   faz-review-bot.yml — on review-* PRs, request reviewers from
+        #     `faz status --json` (author filtered, @-mention fallback).
+        #   faz-gate.yml — every PR runs `faz status`; open CRs or orphan
+        #     XCRs are a red X. CR-soon/CR-later never block, by design.
+        #   faz-ruleset.json — workflows cannot *prevent* pushes; the repo
+        #     ruleset targets ~DEFAULT_BRANCH: PRs only, faz-gate required.
+        reviewBotWorkflow = pkgs.writeText "faz-review-bot.yml" (
+          builtins.readFile ./gh/faz-review-bot.yml
         );
+        fazGateWorkflow = pkgs.writeText "faz-gate.yml" (builtins.readFile ./gh/faz-gate.yml);
+        rulesetJson = builtins.readFile ./gh/faz-ruleset.json;
+        # The hook greps GitHub's ruleset list for this; the JSON file is
+        # the single source of truth for the name.
+        rulesetName = (builtins.fromJSON rulesetJson).name;
+        fazRuleset = pkgs.writeText "faz-ruleset.json" rulesetJson;
 
-        # shellHook snippet: materialize the bot workflow, the merge gate,
-        # and the branch ruleset into the repo. Installs when missing; never
-        # clobbers locally-edited copies (warns instead). Workflows must be
-        # committed for GitHub to see them; the ruleset is applied once via
-        # the printed gh command.
-        installGithubActions = ''
-          faz_install() {
-            if [ ! -e "$2" ]; then
-              mkdir -p "$(dirname "$2")"
-              install -m 644 "$1" "$2"
-              echo "faz: installed $2 — commit it"
-              return 0
-            elif ! cmp -s "$1" "$2"; then
-              echo "faz: note — $2 differs from this faz version's template"
-            fi
-            return 1
-          }
-          faz_install ${reviewBotWorkflow} .github/workflows/faz-review-bot.yml || true
-          faz_install ${fazGateWorkflow} .github/workflows/faz-gate.yml || true
-          if faz_install ${fazRuleset} .github/faz-ruleset.json; then
-            echo "faz: protect the default branch (once, needs admin):"
-            echo "       gh api repos/{owner}/{repo}/rulesets --method POST --input .github/faz-ruleset.json"
-          fi
-          unset -f faz_install
-        '';
+        # shellHook: gh/install.sh with the @vars@ spliced in. Materializes
+        # the three files (install-if-missing, warn-on-drift, never clobber)
+        # and auto-applies the ruleset — see the script for the retry rules.
+        installGithubActions =
+          builtins.replaceStrings
+            [ "@git@" "@gh@" "@reviewBot@" "@gate@" "@ruleset@" "@rulesetName@" ]
+            [
+              (lib.getExe pkgs.git)
+              (lib.getExe pkgs.gh)
+              "${reviewBotWorkflow}"
+              "${fazGateWorkflow}"
+              "${fazRuleset}"
+              (lib.escapeShellArg rulesetName)
+            ]
+            (builtins.readFile ./gh/install.sh);
 
         # Backwards-compatible alias (originally installed only the bot).
         installGithubBot = installGithubActions;
