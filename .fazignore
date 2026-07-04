@@ -1,0 +1,6 @@
+# Files excluded from faz's review scanning (gitignore syntax).
+# These document or demonstrate the CR syntax — their example markers
+# are not real review items.
+README.md
+DEMO.md
+demo/

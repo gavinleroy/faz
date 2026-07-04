@@ -1,0 +1,245 @@
+# Faz — Design
+
+Companion to [README.md](README.md). Records the architecture decisions for the MVP and the
+seams left open for later expansion. Guiding rule: **simple first**, structure later.
+
+## Big picture
+
+Faz is a ratatui TUI, distributed and configured entirely through Nix. A project author calls
+`buildFazProject` in their flake; the result is a **wrapped `faz` binary** with the project's
+configuration baked in. They drop it into a dev shell, hand the shell to anyone, and that person
+runs `faz` — no discovery, no runtime eval, no config files in the repo.
+
+Two windows, cycled with ←/→ (the To Do window was folded into Discussions — one list,
+grouped by who it concerns):
+
+- **Discussions** — every CR thread as an iMessage-style chat, grouped:
+  `Problems` (orphan XCRs, selectable rows with an info pane) → `For you` (your name in a
+  marker: assignee, author, or the target of an `XCR <who> for <you>:`
+  mention — a reply's `for` clause *pings* someone into the thread) → `Everything else`.
+  CR > CR-soon > CR-later within each group. For-you rows carry a warning-colored `●`, and
+  the header tab shows an `●N` attention badge visible from any window.
+- **Building** — streams the raw output of a project-defined *watch command* (PTY).
+
+Keys: ←/→ cycle window · ↑/↓ select · Enter/`e` `$EDITOR` · `r` reply
+(threads only; Shift/Cmd/Alt+Enter sends — plain Enter never; Esc cancels) ·
+`x` context · `c` complete · PgUp/PgDn scroll the chat (never the list) ·
+`t` theme picker · `q` quit. (`R` still forces a full rescan but is unlisted — auto-rescan
+makes it unnecessary; it survives as an escape hatch for platforms where file watching fails.)
+
+Discussions is width-aware: list stacks above the chat under 120 columns, splits
+side-by-side on wider terminals (a setting/toggle is an open CR).
+
+**Themes** (`ratatui-themes` crate, semantic palette slots): light by default —
+Catppuccin Latte. Resolution: `FAZ_THEME` env var (`light`, `dark`, or any theme name like
+`solarized-light`) > the picker-saved theme (`~/.config/faz/theme` — personal preference
+lives per-user, never in the shared manifest) > OSC-11 background probe via `terminal-light`
+(semi-portable; the trick bacon uses — dark terminals get Catppuccin Mocha) > light fallback.
+`t` opens a centered picker overlay: every theme listed by name with a light/dark tag,
+selection live-previews on the whole UI, Enter keeps + persists, Esc reverts.
+
+**Mouse**: capture is enabled (without it, terminals translate the wheel into arrow keys in
+the alternate screen — trackpad scrolling used to change the selection). Wheel scrolls the
+thread in Discussions (the reply editor is a separate layout region, so it stays pinned while
+composing), moves the selection in To Do, navigates the theme picker. Trade-off: native
+text selection needs Shift/Option held. Kind colors map to palette semantics: CR=error,
+CR-soon=warning, CR-later=info; selection uses the palette's selection color; chat messages
+are outlined rounded bubbles (accent border for yours, muted for others — outline, not fill,
+per review feedback). Note: themes required ratatui 0.30 (ratatui-themes
+builds on ratatui-core; 0.29's Color is a different type).
+
+## Nix layer
+
+### `mkFazShell` — the primary interface
+
+A drop-in `mkShell` replacement: it takes **every mkShell argument unchanged** — packages,
+buildInputs, nativeBuildInputs, extra attributes as env vars — plus exactly one addition,
+`watcher`. The shell's inputs feed the watch command's PATH and env; the configured `faz`
+command is injected into the shell.
+
+```nix
+devShells.default = fazFlake.lib.${system}.mkFazShell {
+  name     = "my-project";
+  watcher  = "cargo watch -x check";      # a *resident* watch command
+  packages = [ pkgs.cargo pkgs.rustc pkgs.cargo-watch ];
+  env      = { RUST_BACKTRACE = "1"; };
+};
+# anyone entering the shell just runs: faz
+```
+
+### `buildFazProject` — the building block underneath
+
+Returns a wrapped `faz` binary for setups that don't want the shell integration
+(e.g. `nix run`, CI, custom shells). Takes `{ watcher, environment = { packages, env }, name }`.
+
+Mechanics:
+
+1. `environment` is baked into a `writeShellApplication` wrapper (`faz-watcher`) whose
+   `runtimeInputs` provide the PATH and `runtimeEnv` the variables. Hermetic: the watcher works
+   even outside the dev shell (`nix run`), and survives shell drift.
+2. A JSON **manifest** is written to the store:
+   `{ schemaVersion: 1, name, watcher: { exec: "/nix/store/.../bin/faz-watcher" } }`.
+3. The `faz` binary is wrapped with `wrapProgram --set FAZ_MANIFEST <manifest>`, and
+   `meta.mainProgram = "faz"` is set so `nix run` finds the binary regardless of the
+   derivation name.
+
+Everything is resolved at *shell-build time*. The binary never evaluates Nix. `schemaVersion`
+is the growth seam (error parsers, multiple jobs, CR settings later).
+
+Known trade-offs, accepted:
+
+- Editing `watcher` in the flake requires re-entering the shell (direnv makes this automatic).
+- The watcher wrapper prepends its own PATH but otherwise inherits the ambient environment.
+
+### Environment form
+
+`environment` is a `{ packages, env }` attrset, **not** a devShell derivation — mkShell output
+is not runnable. `mkFazShell` erases the duplication concern: the shell and the watcher are
+declared once, together.
+
+## Runtime (Rust / ratatui)
+
+Startup:
+
+1. Read `FAZ_MANIFEST`. Absent → CR-panel-only mode (works in any repo; adoption path).
+2. Find project root: walk up from cwd to `.git` (fallback: cwd). The one thing that cannot be
+   baked at build time.
+3. Spawn `watcher.exec` under a **PTY** (tools see a terminal: colors, live output), cwd = root,
+   own process group.
+
+Building window:
+
+- Raw PTY bytes feed a **vt100 terminal emulator** whose screen grid the pane renders —
+  clears, cursor movement, and colors behave like a real terminal (cargo-watch's between-run
+  screen clears actually clear; indexed/RGB colors pass through; vt100 default colors stay
+  unset so the theme's base shows through). The emulator resets on watcher respawn and
+  resizes with the terminal.
+- In parallel, ANSI-stripped lines land in the **line-framed ring buffer** — the seam future
+  structured-error parsers fold over. Display and parsing are separate consumers of the same
+  transport. Scrollback navigation in the pane is still a later upgrade.
+- Status line derived from child state: running / exited(code) / restarting-in-Ns (attempt N).
+- Supervision: SIGWINCH → PTY resize. The watcher should always be running: when it exits
+  for any reason, faz respawns it with exponential backoff (500ms doubling to a 30s cap, no
+  retry cap; a run that survived 30s resets the backoff). Teardown lives in `Drop` on the
+  watcher handle — SIGTERM to the process *group* (portable-pty setsids the child, so
+  pid == pgid), 200ms grace (per review: SIGTERM lands in tens of ms, so quit feels instant
+  while cleanup stays guaranteed), SIGKILL — so error exits reap the subtree too.
+
+### Deliberately deferred (researched 2026-07, see decision log)
+
+- **No per-save `nix build` watch loop.** Sandboxed derivation builds are non-incremental and
+  each dirty-tree build re-copies the worktree to the store; per-keystroke hermetic builds are a
+  latency dead end. The user-supplied watch command *is* the fast loop. A manual hermetic
+  `faz build` truth lane can come later.
+- **No LSP harvesting.** `workspace/diagnostic` pull is unimplemented across major servers,
+  LSP has no "diagnostics done" signal, and it never sees link/test/build-phase errors.
+  Later direction is the inverse: serve Faz's diagnostics *as* an LSP server (bacon-ls pattern).
+- **No structured errors yet.** Later plan: tiered adapters (native JSON > SARIF > errorformat
+  regex), generation-counter diagnostic lifecycle (never clear at build start), path remapping.
+
+## Review windows — settled 2026-07-02
+
+Syntax (extending README): `CR <author>: <descr>` (the writer is *both* author and
+assignee — a tracked note-to-self; writing someone else's name is a misuse) or the
+two-name form `CR <author> for <assignee>: <descr>` (author raised it, assignee addresses);
+replies `XCR <user>: <comment>`; plus `CR-soon` and `CR-later` tiers.
+
+- **Detection**: line regex requiring a comment leader (`//`, `#`, `--`, `;`, `*`, `/*`, `<!--`)
+  before the marker — language-agnostic without a parser, no false positives from strings or
+  prose. Usernames: `[A-Za-z0-9._-]+`, compared lowercased. Tree-sitter is the fidelity
+  upgrade path. Binary files (NUL byte) and files > 512 KB are skipped; walking respects
+  `.gitignore` (works without git too).
+- **Threading**: a thread is a CR plus XCRs on *immediately following* comment lines; plain
+  comment lines continue the previous entry's text; a blank comment line keeps the block open.
+  Continuations and replies must use the *same comment-leader family* as the opener (`/*`
+  accepts `*`) — otherwise code like `*p = f();` or `#include` under a `// CR` would be
+  swallowed as thread text. An XCR preceded by blank space or code is a **bug in the code** —
+  surfaced as an error ("Problems" section), never silently attached to an earlier thread.
+- **Identity** (who is "me" — used for To Do matching *and* signing written XCRs): the
+  GitHub username, since that's the name teammates address you by in CR tags. Resolution:
+  `FAZ_USER` env var (explicit override) > `git config github.user` > the gh CLI's logged-in
+  account (`~/.config/gh/hosts.yml`, no network) > `git config user.name` (first token) >
+  `$USER`; always lowercased. Authorship is always explicit in the marker — the writer
+  names themselves — so no `git blame` inference exists anywhere.
+- **Attention** ("For you") = your name anywhere in the thread's markers: assignee
+  (`CR you:` / `CR a for you:`), author (`CR you:` / `CR you for b:`), or mentioned by a reply
+  (`XCR someone for you:` — the reply-`for` is a ping that pulls you in). Marker-based and
+  deterministic; no read-state needed.
+- **Discussions** = all threads (left list) + chat of the selected thread (right): your
+  messages right-aligned, others left-aligned; header shows `author → assignee` and file:line.
+- **Jump**: `e` (and Enter in Discussions) suspends the TUI, runs `$EDITOR +<line> '<file>'`
+  via `sh -c` (so EDITOR values with flags work), resumes, and rescans. Editors not accepting
+  `+line` (VS Code's `-g file:line`) need a shim for now.
+- **Reply from the TUI**: `r` in Discussions opens a real editor in the chat
+  (`ratatui-textarea`): full cursor movement, soft word-wrap, undo, multi-line — plain Enter
+  inserts a newline. The editor grows with the draft up to half the pane. A *modified*
+  Enter sends — plain Enter never does (too easy to fat-finger; it shows the send hint
+  instead). Shift+Enter and Cmd+Enter work in terminals speaking the kitty keyboard protocol
+  (faz enables it when `supports_keyboard_enhancement` says so — Ghostty, kitty, WezTerm,
+  iTerm2 3.5+); Alt+Enter (ESC CR) works everywhere and is the advertised key on legacy
+  terminals. Esc cancels. Sending writes
+  `<indent><leader> XCR <me>: <text>` directly after the thread's last line, reusing the
+  thread's own comment style (`/* ... */` and `<!-- ... -->` get closers so the written line
+  stays a valid comment). Before writing, faz re-validates that the CR marker is still on its
+  scanned line — if the file moved underneath, it refuses and asks for a rescan rather than
+  corrupting code. Known edge: replying to a CR on a bare-`*` line inside a block comment
+  assumes the block continues past it.
+- **Markdown**: comment text *is* markdown. The scanner preserves line structure
+  (continuations join with newlines; blank comment lines are paragraph breaks), and the chat
+  renders it via `tui-markdown` inside the bubbles, with a theme-mapped `StyleSheet`
+  (code = selection bg, headings = accent bold, links = info underlined, blockquotes =
+  muted italic) — the crate's defaults are dark-terminal-only (code white-on-black). This supersedes the earlier
+  join-with-spaces rule the right way: prose continuation lines are CommonMark soft breaks
+  (they flow like a single line), while lists/headings/code keep their structure. Multi-line
+  replies are written as comment continuation lines (one per draft line); `/* */` and
+  `<!-- -->` threads stay single-line (a closer per line would be noise). A reply line that
+  would itself parse as a CR/XCR marker is rejected before writing.
+- **Complete** (`c` in Discussions): deletes the whole thread — CR line, continuations,
+  every XCR — from the source file. Permission: only the thread's *owner* (explicit
+  named author) or its *assignee*; anyone else gets a refusal
+  notice. Two-step confirm (`c` then `c` again; any other key cancels) since it deletes
+  source lines. Same moved-marker validation as replies before writing.
+- **Context view** (`x` in Discussions): full-body *read-only* overlay of the thread's file,
+  opened centered on the discussion. Comment lines of every discussion are collapsed to 💬
+  markers — the active one is a full-width band in the theme's *warning* color (yellow in
+  most palettes) with bold inverted text; others recede to muted italic. The discussion text
+  lives in the thread panel, not here. Real file line numbers (gaps mark the collapsed comments, and match `$EDITOR`).
+  Scrollable (arrows/PgUp/PgDn/wheel); Esc/`x` closes. No editing — that's `$EDITOR`'s job.
+- **Rescan**: automatic. One full scan at startup; a recursive `notify` watcher then feeds a
+  debounced (250ms) dirty set and changed files are re-parsed and spliced into the review
+  state — external edits, new files (including not-yet-`git add`ed ones), and deletions
+  update the panel live. Events honor the root `.gitignore` plus a hard denylist
+  (.git/.faz/target/node_modules/.direnv/result*); applying defers while a reply draft is
+  open so the list can't shift under it, and clears any pending complete-confirmation.
+  Manual `R` (full rescan) and the post-editor/post-reply rescans remain.
+- **Scan criterion**: every non-gitignored text file, whole — no size cap (per review: a CR
+  in a large generated file must not be invisible). Binary = contains a NUL byte. `ignore`
+  crate only; `git ls-files` was rejected because it misses new files not yet added.
+
+## Decision log
+
+| Date | Decision |
+|------|----------|
+| 2026-07-01 | Two-lane research done; per-save `nix build` and LSP harvesting rejected for MVP (full research in brainstorm workflow wf_1904bff7-f0a). |
+| 2026-07-02 | `buildFazProject` returns wrapped faz binary; manifest via `FAZ_MANIFEST`; distribution = dev shell. |
+| 2026-07-02 | Watch command is resident; PTY + raw stream; line-framed ring buffer as parser seam. |
+| 2026-07-02 | TUI: three windows (To Do, Discussions, Building), ←/→ to cycle. |
+| 2026-07-02 | CR detection = comment-leader regex; orphan XCR = flagged error; author via git blame (later removed); identity FAZ_USER > git user.name > $USER; jump via `$EDITOR +line`. |
+| 2026-07-02 | `mkFazShell` (mkShell replacement) is the primary interface; `buildFazProject` underneath; `meta.mainProgram` fixes `nix run`. |
+| 2026-07-02 | To Do Enter jumps to the Discussion; in-TUI XCR replies (`r`, validated write-back); width-aware Discussions split (<120 cols stacks); comment text renders as a single line. |
+| 2026-07-02 | Send guarded: modified Enter only (Shift/Cmd via kitty protocol, Alt universally); chat pane scrolls independently via PgUp/PgDn; identity = GitHub username first (FAZ_USER override). |
+| 2026-07-02 | `CR <owner> for <assignee>:` two-name syntax; `c` completes a thread (owner/assignee only, double-`c` confirm, deletes thread lines from source). Notices preempt footer hints (clipping fix). |
+| 2026-07-02 | Themes via ratatui-themes (ratatui bumped 0.29→0.30 for it): light default (Latte), OSC-11 dark detection (terminal-light), FAZ_THEME override, `t` cycles. |
+| 2026-07-03 | Per in-code review: chat messages are outlined rounded bubbles (not color fill); compose input wraps/grows instead of running off the pane. |
+| 2026-07-03 | Compose is a real editor (ratatui-textarea: cursor moves, stable wrap, multi-line). Comment text = markdown, rendered via tui-markdown; scanner preserves line structure (supersedes join-with-spaces); multi-line replies write continuation lines. |
+| 2026-07-03 | Markdown styles mapped to theme palette via tui-markdown StyleSheet (its defaults painted dark-only backgrounds — the "italics have a background" report). Verified faz emits true SGR italics. Theme picker tracked as CR-soon. |
+| 2026-07-03 | Mouse capture on: wheel scrolls the thread (root cause of "trackpad changes selection": alternate-screen arrow translation). `t` = live-preview theme picker overlay, persisted to ~/.config/faz/theme. |
+| 2026-07-03 | `x` = read-only code-context overlay: discussions collapsed to 💬 markers, real line numbers with gaps, centered on the active thread. Read-only per review decision — editing stays in $EDITOR. |
+| 2026-07-03 | To Do window removed. Discussions groups: Problems → For you (name in any marker; `XCR a for b:` = ping) → Everything else; kind order within groups; ● dots + header ●N badge. Orphans are selectable rows (info pane, e/x work). |
+| 2026-07-03 | Per review: quit grace cut to 200ms; watcher auto-restarts on exit (500ms→30s backoff, healthy-run reset, countdown + attempt in Building title). Agreed next: notify-based auto-rescan; scan all git-tracked files (drop 512KB cap, `git ls-files`). |
+| 2026-07-03 | Auto-rescan shipped (notify, 250ms debounce, per-file splice, deferred while composing). Size cap dropped; criterion = not-gitignored + not-binary (`git ls-files` rejected — misses new files). |
+| 2026-07-03 | Building pane upgraded to a vt100 emulator grid (raw PTY chunks; ring buffer kept as parser seam). Screen clears and colors render faithfully; closes the ANSI-stripping CR. |
+| 2026-07-03 | Semantics fix: `CR <author>:` = writer is both author and assignee (never someone else's name); `git blame` inference removed entirely. `mkFazShell` = all mkShell args + only `watcher`; buildInputs/nativeBuildInputs join the watcher PATH, extra attrs are env vars. |
+| 2026-07-03 | `faz status`: CI gate for "CRs never reach main" — exit 1 while CRs/orphan XCRs remain; per-user action counts (`  user: N` lines + `--json`); CR-soon/CR-later invisible to it (user decision). `.fazignore` (gitignore syntax) excludes docs/demos from scanning — README/DEMO examples were polluting the panel and status. |
+| 2026-07-03 | `faz review start|end`: reader workflow — branch `review-<user>-<HEAD-short>`, base branch + start commit remembered in git branch config; `end` commits "review", refuses empty reviews, pushes, `gh pr create` (best-effort: push survives gh failure, exit 1), returns to base. Wrapped faz carries git+gh on PATH. |
+| 2026-07-03 | `faz whoami` (name + source, exit 1 when unset); identity shown in Discussions title; list regrouped BY ASSIGNEE — `(you)` group first, others alphabetical, kinds within; `$USER` fallback removed (identity = FAZ_USER or git config only; identity-less faz is read-only with guidance). |
