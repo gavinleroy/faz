@@ -144,6 +144,18 @@ gh api repos/{owner}/{repo}/rulesets --method POST --input .github/faz-ruleset.j
 
 The raw templates are also exported (`reviewBotWorkflow`, `fazGateWorkflow`, `fazRuleset`) if you'd rather copy by hand — they live as plain files under [`gh/`](gh/) in the faz repo.
 
+**A Claude skill ships too.** So that an AI agent working in the repo participates in review correctly — reads the `CR`s addressed to it, replies with `XCR`, writes new `CR`s with the right syntax, and never resolves a discussion or strips a `CR` to force a green build (both are humans' calls) — faz materializes a Claude Code skill at `.claude/skills/faz-cr/SKILL.md` and adds it to `.fazignore` (its example markers aren't real reviews). It's the same install-if-missing / warn-on-drift / never-clobber treatment as the GitHub files; the raw template is exported as `fazSkill` and lives under [`skill/`](skill/).
+
+```nix
+shellHook = faz.lib.${sys}.installClaudeSkill;    # skill only
+```
+
+To plant *everything* an adopting repo wants — the GitHub enforcement files, the branch ruleset, and the skill — use the single combined hook (the granular `installGithubActions` / `installClaudeSkill` stay available for composing yourself):
+
+```nix
+shellHook = faz.lib.${sys}.installFaz;            # GitHub actions + ruleset + skill
+```
+
 Per-person preferences stay out of the shared config: `FAZ_USER` overrides your identity (see [Who You Are](#who-you-are)), and `FAZ_THEME` — or the in-app picker (`t`) — sets the color theme.
 
 ## Nice to Haves

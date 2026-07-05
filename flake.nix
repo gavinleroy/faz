@@ -150,6 +150,24 @@
         # Backwards-compatible alias (originally installed only the bot).
         installGithubBot = installGithubActions;
 
+        # The Claude skill that teaches an agent the CR system — a concrete
+        # file in skill/, same treatment as the gh/ artifacts. Materialized
+        # into .claude/skills/faz-cr/ so any Claude working in an adopting
+        # repo reads, answers, and writes CR comments correctly.
+        fazSkill = pkgs.writeText "SKILL.md" (builtins.readFile ./skill/SKILL.md);
+
+        # shellHook: plant the skill (install-if-missing, warn-on-drift,
+        # never clobber) and add it to .fazignore so its example markers
+        # aren't scanned as real reviews — see the script for details.
+        installClaudeSkill = builtins.replaceStrings [ "@skill@" ] [ "${fazSkill}" ] (
+          builtins.readFile ./skill/install.sh
+        );
+
+        # One hook for everything an adopting repo wants: GitHub enforcement
+        # (workflows + ruleset) plus the Claude CR skill. Composes via the
+        # ordinary shellHook arg, so mkFazShell's contract is untouched.
+        installFaz = installGithubActions + "\n" + installClaudeSkill;
+
         rustToolchain = with pkgs; [
           cargo
           rustc
@@ -176,9 +194,12 @@
             mkFazShell
             installGithubActions
             installGithubBot
+            installClaudeSkill
+            installFaz
             reviewBotWorkflow
             fazGateWorkflow
             fazRuleset
+            fazSkill
             ;
         };
 
