@@ -224,11 +224,16 @@
           installPhase = "mkdir -p $out";
         });
         # Same sandbox as webDist, different build phase: run biome + tsc.
-        webCheck = webDist.overrideAttrs (_: {
+        webCheck = webDist.overrideAttrs (old: {
           pname = "faz-web-check";
+          nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ pkgs.biome ];
           buildPhase = ''
             runHook preBuild
-            pnpm check
+            # The npm biome wrapper spawns a prebuilt native binary; inside the
+            # Linux Nix sandbox that binary resolves to ENOENT, so use the
+            # nixpkgs biome executable directly and keep pnpm only for tsc.
+            ${lib.getExe pkgs.biome} check .
+            pnpm exec tsc --noEmit
             runHook postBuild
           '';
           installPhase = ''
