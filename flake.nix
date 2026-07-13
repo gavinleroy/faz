@@ -202,9 +202,19 @@
         installGithubBot = installGithubActions;
 
         # shellHook: plant .git/hooks/pre-commit (fmt + clippy + web check)
-        # into the clone. Same install-if-missing / warn-on-drift / never-
-        # clobber treatment as the GitHub artifacts.
-        installPrecommit = builtins.replaceStrings [ "@hook@" ] [ "${./hooks/pre-commit}" ] (
+        # into the clone. Each installed hook carries `faz-hook-version:
+        # <rev>` at the top — on shell re-entry the installer clobbers
+        # when the stamp differs (Faz upgrade) and warns without touching
+        # when the content differs at the same stamp (user hand-edit).
+        # `self.rev` is set from a clean git tree, `self.dirtyRev` from a
+        # dirty one; consumers pinning `github:...` always get `rev`.
+        fazVersion = self.rev or self.dirtyRev or "unversioned";
+        precommitStamped = pkgs.writeText "pre-commit" (
+          builtins.replaceStrings [ "@version@" ] [ fazVersion ] (
+            builtins.readFile ./hooks/pre-commit
+          )
+        );
+        installPrecommit = builtins.replaceStrings [ "@hook@" ] [ "${precommitStamped}" ] (
           builtins.readFile ./hooks/install.sh
         );
 
@@ -224,11 +234,20 @@
           installPhase = "mkdir -p $out";
         });
         # Same sandbox as webDist, different build phase: run biome + tsc.
-        webCheck = webDist.overrideAttrs (_: {
+        # `biome` comes from nixpkgs rather than pnpm's platform-specific
+        # optionalDeps — pnpm's Nix fetcher downloads the per-platform
+        # native tarballs but doesn't reliably extract them into the
+        # sandbox `node_modules/@biomejs/cli-<platform>/` where biome's
+        # launcher expects them. `pkgs.biome` is always native for the
+        # host system (Linux on CI, Darwin locally) and matches the
+        # 2.4.15 pinned in package.json.
+        webCheck = webDist.overrideAttrs (old: {
           pname = "faz-web-check";
+          nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ pkgs.biome ];
           buildPhase = ''
             runHook preBuild
-            pnpm check
+            biome check .
+            ./node_modules/.bin/tsc --noEmit
             runHook postBuild
           '';
           installPhase = ''
@@ -266,9 +285,14 @@
         ];
 
         # For hacking on the SPA (`pnpm dev` proxies to a running faz web).
+        # Pin pnpm_10 so the dev shell agrees with `webDist` — otherwise
+        # `web/node_modules` is populated by one version and the pre-commit
+        # hook's biome/tsc are invoked under another, and pnpm 11 refuses to
+        # rebuild without a TTY inside a git hook (ERR_PNPM_ABORTED_REMOVE_
+        # MODULES_DIR_NO_TTY).
         webToolchain = with pkgs; [
           nodejs
-          pnpm
+          pnpm_10
         ];
       in
       {

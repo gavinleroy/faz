@@ -1,28 +1,47 @@
 #!/usr/bin/env bash
+# faz-hook-version: @version@
 # Faz pre-commit gate: no commit may bypass fmt/lint/typecheck.
 # Auto-installed into .git/hooks/pre-commit by the dev shell's shellHook.
 #
 # The hook runs under the project's `nix develop` environment (via nix
-# shell if the user hasn't already entered it) so cargo/pnpm/biome are
-# always on PATH regardless of what the host has.
+# develop --command when the user hasn't already entered it) so cargo,
+# biome, and tsc are always reachable regardless of what the host has.
+# We deliberately do NOT run `pnpm install` here — pnpm inside a hook
+# has no TTY and errors trying to purge stale modules. The user is
+# expected to have run `pnpm install --dir web` once in the dev shell.
 set -euo pipefail
 
 repo="$(git rev-parse --show-toplevel)"
 cd "$repo"
 
-# `nix develop -c` is slow on a cold cache; when we're already inside the
-# devshell (IN_NIX_SHELL is set) run the checks directly.
+# `nix develop -c` warms slowly; when we're already inside the devshell
+# (IN_NIX_SHELL) run the checks in-process.
 if [ -z "${IN_NIX_SHELL:-}" ]; then
   runner=(nix develop --command)
 else
   runner=(env)
 fi
 
+fail() {
+  echo
+  echo "faz pre-commit: $1 FAILED — fix and re-commit"
+  echo "                (bypass in an emergency with \`git commit --no-verify\`)"
+  exit 1
+}
+
 echo "faz pre-commit: cargo fmt --check"
-"${runner[@]}" cargo fmt --check
+"${runner[@]}" cargo fmt --check || fail "cargo fmt --check"
 
 echo "faz pre-commit: cargo clippy --all-targets -- -D warnings"
-"${runner[@]}" cargo clippy --all-targets --quiet -- -D warnings
+"${runner[@]}" cargo clippy --all-targets --quiet -- -D warnings || fail "cargo clippy"
 
-echo "faz pre-commit: web typecheck + biome check"
-"${runner[@]}" bash -c 'cd web && pnpm install --frozen-lockfile --prefer-offline --silent && pnpm check'
+echo "faz pre-commit: web check (biome + tsc)"
+if [ ! -x web/node_modules/.bin/biome ] || [ ! -x web/node_modules/.bin/tsc ]; then
+  echo "faz pre-commit: web/node_modules is missing or incomplete"
+  echo "                run \`pnpm install --dir web\` (inside the dev shell) and re-commit"
+  exit 1
+fi
+"${runner[@]}" bash -c 'cd web && ./node_modules/.bin/biome check .' \
+  || fail "biome check"
+"${runner[@]}" bash -c 'cd web && ./node_modules/.bin/tsc --noEmit' \
+  || fail "tsc --noEmit"
