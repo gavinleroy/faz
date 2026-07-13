@@ -34,6 +34,56 @@
           meta.mainProgram = "faz";
         };
 
+        # The faz web SPA (SolidJS + vite), built hermetically with pnpm
+        # (pnpmDeps pins the registry fetch by hash). The Rust build never
+        # depends on it: the wrapped faz serves it at *runtime* through
+        # FAZ_WEB_DIST — the same pattern as FAZ_MANIFEST — so editing the
+        # SPA only re-wraps, never recompiles.
+        webDist = pkgs.stdenv.mkDerivation (finalAttrs: {
+          pname = "faz-web";
+          version = "0.1.0";
+          src = lib.fileset.toSource {
+            root = ./web;
+            fileset = lib.fileset.unions [
+              ./web/package.json
+              ./web/pnpm-lock.yaml
+              ./web/vite.config.ts
+              ./web/tsconfig.json
+              ./web/biome.json
+              ./web/.gitignore
+              ./web/index.html
+              ./web/src
+            ];
+          };
+          nativeBuildInputs = [
+            pkgs.nodejs
+            # pnpm 11 on Darwin gets SIGKILL'd after install completes
+            # (dangling FDs in the sandbox exit); pin an earlier line that
+            # doesn't hit the bug. Dev shell can still use whatever pnpm.
+            # `.override { pnpm = ...; }` is the non-deprecated way to keep
+            # the top-level hook + fetcher pointed at a specific version;
+            # the hook doesn't drop pnpm on PATH itself, so we still add
+            # `pnpm_10` as a build input.
+            pkgs.pnpm_10
+            (pkgs.pnpmConfigHook.override { pnpm = pkgs.pnpm_10; })
+          ];
+          pnpmDeps = (pkgs.fetchPnpmDeps.override { pnpm = pkgs.pnpm_10; }) {
+            inherit (finalAttrs) pname version src;
+            fetcherVersion = 3;
+            hash = "sha256-E5UzRCUAe7tkSSajekr2gt19GZV4ZgdGmVXUjAIWeac=";
+          };
+          buildPhase = ''
+            runHook preBuild
+            pnpm build
+            runHook postBuild
+          '';
+          installPhase = ''
+            runHook preInstall
+            cp -r dist $out
+            runHook postInstall
+          '';
+        });
+
         # Low-level building block: a `faz` binary with the project's
         # watcher + environment baked in. Prefer mkFazShell below.
         buildFazProject =
@@ -66,6 +116,7 @@
             postBuild = ''
               wrapProgram $out/bin/faz \
                 --set FAZ_MANIFEST ${manifest} \
+                --set FAZ_WEB_DIST ${webDist} \
                 --prefix PATH : ${pkgs.lib.makeBinPath [ pkgs.git pkgs.gh ]}
             '';
             meta.mainProgram = "faz";
@@ -150,6 +201,43 @@
         # Backwards-compatible alias (originally installed only the bot).
         installGithubBot = installGithubActions;
 
+        # shellHook: plant .git/hooks/pre-commit (fmt + clippy + web check)
+        # into the clone. Same install-if-missing / warn-on-drift / never-
+        # clobber treatment as the GitHub artifacts.
+        installPrecommit = builtins.replaceStrings [ "@hook@" ] [ "${./hooks/pre-commit}" ] (
+          builtins.readFile ./hooks/install.sh
+        );
+
+        # Sibling checks so `nix flake check` fails on formatting / lint /
+        # web-typecheck regressions — the CI backstop for anyone who
+        # bypasses the local pre-commit hook.
+        faz-fmt-check = faz-unwrapped.overrideAttrs (old: {
+          pname = "faz-fmt";
+          nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ pkgs.rustfmt ];
+          checkPhase = "cargo fmt --check";
+          installPhase = "mkdir -p $out";
+        });
+        faz-clippy-check = faz-unwrapped.overrideAttrs (old: {
+          pname = "faz-clippy";
+          nativeBuildInputs = (old.nativeBuildInputs or [ ]) ++ [ pkgs.clippy ];
+          checkPhase = "cargo clippy --all-targets --release -- -D warnings";
+          installPhase = "mkdir -p $out";
+        });
+        # Same sandbox as webDist, different build phase: run biome + tsc.
+        webCheck = webDist.overrideAttrs (_: {
+          pname = "faz-web-check";
+          buildPhase = ''
+            runHook preBuild
+            pnpm check
+            runHook postBuild
+          '';
+          installPhase = ''
+            runHook preInstall
+            mkdir -p $out && echo ok > $out/ok
+            runHook postInstall
+          '';
+        });
+
         # The Claude skill that teaches an agent the CR system — a concrete
         # file in skill/, same treatment as the gh/ artifacts. Materialized
         # into .claude/skills/faz-cr/ so any Claude working in an adopting
@@ -176,10 +264,19 @@
           rustfmt
           cargo-watch
         ];
+
+        # For hacking on the SPA (`pnpm dev` proxies to a running faz web).
+        webToolchain = with pkgs; [
+          nodejs
+          pnpm
+        ];
       in
       {
         packages = {
           default = faz-unwrapped;
+          # The built SPA on its own — `nix build .#web` (and the target
+          # for resolving the pnpmDeps hash).
+          web = webDist;
           # `nix run .#dogfood` — faz configured for developing faz itself.
           dogfood = buildFazProject {
             name = "faz-dev";
@@ -194,6 +291,7 @@
             mkFazShell
             installGithubActions
             installGithubBot
+            installPrecommit
             installClaudeSkill
             installFaz
             reviewBotWorkflow
@@ -204,18 +302,28 @@
         };
 
         devShells = {
-          # Dogfooding by default: enter the shell, run `faz`.
+          # Dogfooding by default: enter the shell, run `faz` (or `faz web`).
+          # FAZ_WEB_DIST lets a plain `cargo run -- web` serve the built SPA.
+          # shellHook installs the pre-commit hook on first entry (fmt +
+          # clippy + web check must pass before any commit lands).
           default = mkFazShell {
             name = "faz";
             watcher = "cargo watch -x check";
-            packages = rustToolchain;
+            packages = rustToolchain ++ webToolchain;
+            FAZ_WEB_DIST = "${webDist}";
+            shellHook = installPrecommit;
           };
-          # Escape hatch: plain toolchain, usable even when faz itself
-          # doesn't build (the default shell needs a working faz).
-          bootstrap = pkgs.mkShell { packages = rustToolchain; };
+          # Escape hatch: plain toolchain, usable even when faz (or the
+          # SPA build) is broken — so no webDist reference here.
+          bootstrap = pkgs.mkShell { packages = rustToolchain ++ webToolchain; };
         };
 
-        checks.package = faz-unwrapped;
+        checks = {
+          package = faz-unwrapped;
+          fmt = faz-fmt-check;
+          clippy = faz-clippy-check;
+          web = webCheck;
+        };
 
         formatter = pkgs.nixfmt-rfc-style;
       }

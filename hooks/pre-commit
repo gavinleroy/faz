@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# Faz pre-commit gate: no commit may bypass fmt/lint/typecheck.
+# Auto-installed into .git/hooks/pre-commit by the dev shell's shellHook.
+#
+# The hook runs under the project's `nix develop` environment (via nix
+# shell if the user hasn't already entered it) so cargo/pnpm/biome are
+# always on PATH regardless of what the host has.
+set -euo pipefail
+
+repo="$(git rev-parse --show-toplevel)"
+cd "$repo"
+
+# `nix develop -c` is slow on a cold cache; when we're already inside the
+# devshell (IN_NIX_SHELL is set) run the checks directly.
+if [ -z "${IN_NIX_SHELL:-}" ]; then
+  runner=(nix develop --command)
+else
+  runner=(env)
+fi
+
+echo "faz pre-commit: cargo fmt --check"
+"${runner[@]}" cargo fmt --check
+
+echo "faz pre-commit: cargo clippy --all-targets -- -D warnings"
+"${runner[@]}" cargo clippy --all-targets --quiet -- -D warnings
+
+echo "faz pre-commit: web typecheck + biome check"
+"${runner[@]}" bash -c 'cd web && pnpm install --frozen-lockfile --prefer-offline --silent && pnpm check'

@@ -5,12 +5,15 @@ use std::sync::OnceLock;
 
 use anyhow::Context;
 use regex::Regex;
+use serde::Serialize;
 
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
 pub enum Kind {
+    #[serde(rename = "CR")]
     Cr,
+    #[serde(rename = "CR-soon")]
     CrSoon,
+    #[serde(rename = "CR-later")]
     CrLater,
 }
 
@@ -32,7 +35,7 @@ impl Kind {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Reply {
     pub user: String,
     pub text: String,
@@ -41,7 +44,7 @@ pub struct Reply {
     pub mentions: Option<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Thread {
     pub kind: Kind,
     /// Who must address this.
@@ -69,12 +72,15 @@ impl Thread {
     pub fn concerns(&self, me: &str) -> bool {
         self.assignee == me
             || self.author == me
-            || self.replies.iter().any(|r| r.mentions.as_deref() == Some(me))
+            || self
+                .replies
+                .iter()
+                .any(|r| r.mentions.as_deref() == Some(me))
     }
 }
 
 /// An XCR with a blank line or code before it — a bug per the CR convention.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Orphan {
     pub user: String,
     pub text: String,
@@ -189,7 +195,11 @@ pub fn scan(root: &Path) -> ReviewState {
         orphans.extend(o);
     }
 
-    let mut state = ReviewState { me, threads, orphans };
+    let mut state = ReviewState {
+        me,
+        threads,
+        orphans,
+    };
     sort_state(&mut state);
     state
 }
@@ -214,7 +224,9 @@ fn sort_state(state: &mut ReviewState) {
     state.threads.sort_by(|a, b| {
         (a.kind.precedence(), &a.file, a.line).cmp(&(b.kind.precedence(), &b.file, b.line))
     });
-    state.orphans.sort_by(|a, b| (&a.file, a.line).cmp(&(&b.file, b.line)));
+    state
+        .orphans
+        .sort_by(|a, b| (&a.file, a.line).cmp(&(&b.file, b.line)));
 }
 
 fn parse_lines(file: &Path, text: &str) -> (Vec<Thread>, Vec<Orphan>) {
@@ -251,13 +263,22 @@ fn parse_lines(file: &Path, text: &str) -> (Vec<Thread>, Vec<Orphan>) {
                 match cur.as_mut() {
                     // Adjacent to an open thread, same comment syntax: a reply.
                     Some(b) if b.last_line + 1 == lineno && family_compatible(b.family, family) => {
-                        b.thread.replies.push(Reply { user, text: txt, mentions });
+                        b.thread.replies.push(Reply {
+                            user,
+                            text: txt,
+                            mentions,
+                        });
                         b.last_line = lineno;
                     }
                     // Space or code before an XCR is a bug in the code.
                     _ => {
                         flush(&mut cur, &mut threads);
-                        orphans.push(Orphan { user, text: txt, file: file.into(), line: lineno });
+                        orphans.push(Orphan {
+                            user,
+                            text: txt,
+                            file: file.into(),
+                            line: lineno,
+                        });
                     }
                 }
             } else {
@@ -343,9 +364,11 @@ fn insert_reply_line(
     let reply_lines: Vec<String> = if closer.is_empty() {
         let mut it = text.lines();
         let first = it.next().unwrap_or("");
-        let mut ls = vec![format!("{}{} XCR {}: {}", thread.indent, thread.leader, me, first)
-            .trim_end()
-            .to_string()];
+        let mut ls = vec![
+            format!("{}{} XCR {}: {}", thread.indent, thread.leader, me, first)
+                .trim_end()
+                .to_string(),
+        ];
         for l in it {
             ls.push(
                 format!("{}{}   {}", thread.indent, thread.leader, l)
@@ -421,8 +444,8 @@ fn remove_thread_lines(content: &str, thread: &Thread) -> anyhow::Result<String>
 /// Mark a thread complete: remove it from the source file entirely.
 pub fn complete_thread(root: &Path, thread: &Thread) -> anyhow::Result<()> {
     let path = root.join(&thread.file);
-    let content = fs::read_to_string(&path)
-        .with_context(|| format!("reading {}", thread.file.display()))?;
+    let content =
+        fs::read_to_string(&path).with_context(|| format!("reading {}", thread.file.display()))?;
     let updated = remove_thread_lines(&content, thread)?;
     fs::write(&path, updated).with_context(|| format!("writing {}", thread.file.display()))
 }
@@ -431,8 +454,8 @@ pub fn complete_thread(root: &Path, thread: &Thread) -> anyhow::Result<()> {
 pub fn append_reply(root: &Path, thread: &Thread, me: &str, text: &str) -> anyhow::Result<()> {
     anyhow::ensure!(!text.trim().is_empty(), "empty reply");
     let path = root.join(&thread.file);
-    let content = fs::read_to_string(&path)
-        .with_context(|| format!("reading {}", thread.file.display()))?;
+    let content =
+        fs::read_to_string(&path).with_context(|| format!("reading {}", thread.file.display()))?;
     let updated = insert_reply_line(&content, thread, me, text)?;
     fs::write(&path, updated).with_context(|| format!("writing {}", thread.file.display()))
 }
@@ -461,7 +484,9 @@ pub fn identity_source(root: &Path) -> Option<(String, &'static str)> {
 /// Empty string when no identity is configured: faz still renders every
 /// discussion, but nothing is "yours" and writing actions are refused.
 pub fn identity(root: &Path) -> String {
-    identity_source(root).map(|(user, _)| user).unwrap_or_default()
+    identity_source(root)
+        .map(|(user, _)| user)
+        .unwrap_or_default()
 }
 
 fn git_config(root: &Path, key: &str) -> Option<String> {
@@ -496,10 +521,7 @@ fn parse_gh_hosts(text: &str) -> Option<String> {
 }
 
 fn normalize(name: &str) -> String {
-    name.split_whitespace()
-        .next()
-        .unwrap_or("")
-        .to_lowercase()
+    name.split_whitespace().next().unwrap_or("").to_lowercase()
 }
 
 #[cfg(test)]
@@ -544,7 +566,10 @@ mod tests {
         assert!(orphans.is_empty());
         assert_eq!(threads.len(), 1);
         // Line structure is preserved: comment text is markdown.
-        assert_eq!(threads[0].body, "is this bound right?\nit fails on empty input");
+        assert_eq!(
+            threads[0].body,
+            "is this bound right?\nit fails on empty input"
+        );
         assert_eq!(threads[0].replies.len(), 1);
         assert_eq!(threads[0].replies[0].user, "bob");
         assert_eq!(threads[0].replies[0].text, "yes, checked upstream\ntwice");
@@ -648,7 +673,11 @@ mod tests {
 
     #[test]
     fn mismatched_leader_xcr_is_orphan() {
-        let src = [cr("R alice: c-style"), format!("# X{} bob: python-style", "CR")].join("\n");
+        let src = [
+            cr("R alice: c-style"),
+            format!("# X{} bob: python-style", "CR"),
+        ]
+        .join("\n");
         let (threads, orphans) = parse(&src);
         assert_eq!(threads.len(), 1);
         assert!(threads[0].replies.is_empty());
@@ -692,14 +721,21 @@ mod tests {
         let src = format!("    # {}-soon carol: python thing\n", "CR");
         let (threads, _) = parse(&src);
         let updated = insert_reply_line(&src, &threads[0], "me", "ok").unwrap();
-        assert!(updated.lines().nth(1).unwrap().starts_with("    # XCR me: ok"));
+        assert!(updated
+            .lines()
+            .nth(1)
+            .unwrap()
+            .starts_with("    # XCR me: ok"));
     }
 
     #[test]
     fn insert_reply_closes_block_and_html_comments() {
         for (open, want) in [
             (format!("/* {} eve: block */", "CR"), "/* XCR me: yes */"),
-            (format!("<!-- {} eve: html -->", "CR"), "<!-- XCR me: yes -->"),
+            (
+                format!("<!-- {} eve: html -->", "CR"),
+                "<!-- XCR me: yes -->",
+            ),
         ] {
             let (threads, _) = parse(&open);
             let updated = insert_reply_line(&open, &threads[0], "me", "yes").unwrap();
@@ -738,7 +774,11 @@ mod tests {
 
     #[test]
     fn plain_xcr_has_no_mention() {
-        let src = [cr("R bob: thread"), format!("// X{} alice: plain reply", "CR")].join("\n");
+        let src = [
+            cr("R bob: thread"),
+            format!("// X{} alice: plain reply", "CR"),
+        ]
+        .join("\n");
         let (threads, _) = parse(&src);
         assert_eq!(threads[0].replies[0].mentions, None);
         assert!(!threads[0].concerns("claude"));
@@ -803,7 +843,11 @@ mod tests {
         // Edit: thread text changes, an orphan appears.
         fs::write(
             &file,
-            format!("{}\nfn x() {{}}\n// X{} bob: stray\n", cr("R alice: edited"), "CR"),
+            format!(
+                "{}\nfn x() {{}}\n// X{} bob: stray\n",
+                cr("R alice: edited"),
+                "CR"
+            ),
         )
         .unwrap();
         rescan_file(&mut state, &dir, Path::new("a.rs"));
@@ -822,8 +866,16 @@ mod tests {
     fn fazignore_excludes_files_from_scanning() {
         let dir = std::env::temp_dir().join(format!("faz-ignore-test-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("real.rs"), format!("{}\n", cr("R alice: real item"))).unwrap();
-        fs::write(dir.join("DOCS.md"), format!("{}\n", cr("R bob: just an example"))).unwrap();
+        fs::write(
+            dir.join("real.rs"),
+            format!("{}\n", cr("R alice: real item")),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("DOCS.md"),
+            format!("{}\n", cr("R bob: just an example")),
+        )
+        .unwrap();
         fs::write(dir.join(".fazignore"), "DOCS.md\n").unwrap();
         let state = scan(&dir);
         assert_eq!(state.threads.len(), 1);
@@ -853,8 +905,12 @@ mod tests {
         assert_eq!(threads[0].replies[0].text, "fixed — see the new Lemma 3.1");
 
         // Replies written by faz reuse the % leader and round-trip.
-        let updated = insert_reply_line(&src, &threads[0], "carol", "verified numerically").unwrap();
-        assert_eq!(updated.lines().nth(3).unwrap(), format!("% X{} carol: verified numerically", "CR"));
+        let updated =
+            insert_reply_line(&src, &threads[0], "carol", "verified numerically").unwrap();
+        assert_eq!(
+            updated.lines().nth(3).unwrap(),
+            format!("% X{} carol: verified numerically", "CR")
+        );
         let (rethreads, reorphans) = parse_lines(Path::new("paper.tex"), &updated);
         assert!(reorphans.is_empty());
         assert_eq!(rethreads[0].replies.len(), 2);
@@ -873,21 +929,34 @@ mod tests {
         let (threads, orphans) = parse_lines(Path::new("p.tex"), &src);
         assert!(orphans.is_empty());
         assert_eq!(threads.len(), 1);
-        assert_eq!(threads[0].body, "double-percent marker\ndeeper continuation");
+        assert_eq!(
+            threads[0].body,
+            "double-percent marker\ndeeper continuation"
+        );
         assert_eq!(threads[0].replies.len(), 1);
         assert_eq!(threads[0].leader, "%%");
         // faz-written replies reuse the thread's exact leader.
         let updated = insert_reply_line(&src, &threads[0], "carol", "ok").unwrap();
-        assert_eq!(updated.lines().nth(3).unwrap(), format!("%% X{} carol: ok", "CR"));
+        assert_eq!(
+            updated.lines().nth(3).unwrap(),
+            format!("%% X{} carol: ok", "CR")
+        );
 
-        let (t3, _) = parse_lines(Path::new("d.rs"), &format!("/// {} dave: doc-comment marker", "CR"));
+        let (t3, _) = parse_lines(
+            Path::new("d.rs"),
+            &format!("/// {} dave: doc-comment marker", "CR"),
+        );
         assert_eq!(t3[0].leader, "///");
     }
 
     #[test]
     fn percent_is_its_own_comment_family() {
         // A % line under a // thread is not a continuation.
-        let src = [cr("R alice: c-style thread"), "% stray latex-style line".to_string()].join("\n");
+        let src = [
+            cr("R alice: c-style thread"),
+            "% stray latex-style line".to_string(),
+        ]
+        .join("\n");
         let (threads, _) = parse_lines(Path::new("t.rs"), &src);
         assert_eq!(threads[0].body, "c-style thread");
         assert_eq!(threads[0].last_line, 1);
@@ -915,7 +984,10 @@ mod tests {
         // Round-trip: line structure survives.
         let (rethreads, reorphans) = parse(&updated);
         assert!(reorphans.is_empty());
-        assert_eq!(rethreads[0].replies[0].text, "first line\n- a list\n- of items");
+        assert_eq!(
+            rethreads[0].replies[0].text,
+            "first line\n- a list\n- of items"
+        );
     }
 
     #[test]

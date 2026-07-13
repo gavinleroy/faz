@@ -92,6 +92,26 @@ Because identity is per-person, it never belongs in the shared Nix configuration
 
 Faz continuously builds projects in watch mode. A project declares — in Nix — a resident *watch command* (`cargo watch -x check`, `tsc --watch`, whatever fits) plus the environment it needs; faz runs it under a PTY, renders its output through a terminal emulator (colors and screen-clears behave exactly like your terminal), and supervises it: if the command dies, faz restarts it with backoff. Faz itself is distributed via Nix — see [Fazendo](#fazendo).
 
+## Web Panel
+
+The same system in a browser, for everyone who'd rather not live in a terminal:
+
+```sh
+nix develop -c faz web        # prints (and opens) http://127.0.0.1:<port>/?token=…
+faz web --port 7343           # fixed port — what the vite dev proxy expects
+```
+
+Everything the TUI does is here: discussions grouped by assignee with the attention dots and the ●N badge, markdown chat bubbles, replying (⌘⏎/Ctrl⏎ sends), completing (owner or assignee only, with a confirm), the read-only code context, and the watcher's output — all streaming live over a WebSocket, so the panel follows your editor exactly like the TUI does. It works in manifest-less repos too (review-only), and both frontends drive the same engine underneath.
+
+Two deliberate differences from the TUI:
+
+- **The Building pane is a log, not a terminal.** Lines stream in with their colors (converted server-side), scroll back naturally, and are selectable; screen clears don't clear — that's the web-native idiom for build output. The TUI keeps the faithful vt100 grid.
+- **It authenticates.** The server binds `127.0.0.1` only, and every API call must carry the per-run token from the printed URL: the API writes to your source files (replies, completes), so it is never exposed unauthenticated — even locally. `Ctrl-C`/SIGTERM shut the watcher down with the server.
+
+The SPA ships inside the Nix-wrapped `faz` (`FAZ_WEB_DIST`, the same baking pattern as the manifest), and comment markdown is rendered and sanitized server-side.
+
+The SPA is TypeScript (strict), formatted and linted by [Biome](https://biomejs.dev/); `pnpm check` runs both. Entering the dev shell auto-installs a `pre-commit` hook that also runs `cargo fmt --check`, `cargo clippy -D warnings`, and `pnpm check` — no unformatted or untyped code lands. The same gates are `nix flake check` derivations (`fmt`, `clippy`, `web`), so CI catches anyone who bypasses the hook.
+
 ## Fazendo
 
 Incorporating Faz into a project is one function call in your flake. `mkFazShell` is a drop-in replacement for `mkShell`: it accepts **all of the same inputs as `mkShell`** — `packages`, `buildInputs`, `nativeBuildInputs`, extra attributes as environment variables, everything — plus exactly one addition: the `watcher` command. The shell's inputs feed the watch command's PATH and environment, and the configured `faz` binary is injected into the shell.

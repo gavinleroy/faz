@@ -7,8 +7,11 @@ use ratatui_themes::{ThemeName, ThemePalette};
 use textwrap::core::display_width;
 use tui_markdown::{Options as MdOptions, StyleSheet};
 
-use crate::app::{App, ContextRow, ListEntry, WatcherStatus, Window};
-use crate::review::{Kind, Thread};
+use crate::core::context::ContextRow;
+use crate::core::engine::WatcherStatus;
+use crate::core::group::ListEntry;
+use crate::core::review::{Kind, Thread};
+use crate::tui::app::{App, Window};
 
 /// tui-markdown's defaults are hardcoded for dark terminals (code is
 /// white-on-black, H1 sits on a cyan background). Feed it the active palette
@@ -230,6 +233,7 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
         }
     };
     let project = app
+        .engine
         .manifest
         .as_ref()
         .map(|m| format!("  {}", m.name))
@@ -288,10 +292,10 @@ fn render_discussions(frame: &mut Frame, area: Rect, app: &mut App) {
     // then everything else (CR > CR-soon > CR-later inside each group).
     let p = app.theme.palette();
     // Who faz thinks you are, always visible; unset identity says so loudly.
-    let me_label = if app.review.me.is_empty() {
+    let me_label = if app.engine.review.me.is_empty() {
         " Discussions — no identity (set FAZ_USER) ".to_string()
     } else {
-        format!(" Discussions — {} ", app.review.me)
+        format!(" Discussions — {} ", app.engine.review.me)
     };
     let block = bordered(me_label, &p);
     let inner = block.inner(list_area);
@@ -326,7 +330,7 @@ fn render_discussions(frame: &mut Frame, area: Rect, app: &mut App) {
             };
             let line = match entry {
                 ListEntry::Orphan(i) => {
-                    let o = &app.review.orphans[*i];
+                    let o = &app.engine.review.orphans[*i];
                     Line::from(vec![
                         Span::styled("✗ ", Style::default().fg(p.error)),
                         Span::styled(
@@ -337,14 +341,15 @@ fn render_discussions(frame: &mut Frame, area: Rect, app: &mut App) {
                     .style(row_style)
                 }
                 ListEntry::Thread(i) => {
-                    let t = &app.review.threads[*i];
+                    let t = &app.engine.review.threads[*i];
                     // The attention dot: your name is in this thread's
                     // markers — it follows the thread into any group.
-                    let dot = if t.concerns(&app.review.me) && !app.review.me.is_empty() {
-                        Span::styled("● ", Style::default().fg(p.warning))
-                    } else {
-                        Span::raw("  ")
-                    };
+                    let dot =
+                        if t.concerns(&app.engine.review.me) && !app.engine.review.me.is_empty() {
+                            Span::styled("● ", Style::default().fg(p.warning))
+                        } else {
+                            Span::raw("  ")
+                        };
                     Line::from(vec![
                         dot,
                         kind_span(t.kind, &p),
@@ -386,12 +391,12 @@ fn render_discussions(frame: &mut Frame, area: Rect, app: &mut App) {
     let selected = app.disc_entries().get(app.disc_sel).map(|(_, e)| *e);
     let lines = match selected {
         Some(ListEntry::Thread(i)) => {
-            let thread = &app.review.threads[i];
-            chat_lines(thread, &app.review.me, msg_area.width, &p)
+            let thread = &app.engine.review.threads[i];
+            chat_lines(thread, &app.engine.review.me, msg_area.width, &p)
         }
         // Orphans have no thread: explain instead of chatting.
         Some(ListEntry::Orphan(i)) => {
-            let o = &app.review.orphans[i];
+            let o = &app.engine.review.orphans[i];
             vec![
                 Line::from(Span::styled(
                     format!(
@@ -582,7 +587,9 @@ fn term_lines(screen: &vt100::Screen) -> Vec<Line<'static>> {
         let mut run = String::new();
         let mut run_style = Style::default();
         for col in 0..cols {
-            let Some(cell) = screen.cell(row, col) else { continue };
+            let Some(cell) = screen.cell(row, col) else {
+                continue;
+            };
             if cell.is_wide_continuation() {
                 continue;
             }
@@ -622,38 +629,14 @@ fn term_lines(screen: &vt100::Screen) -> Vec<Line<'static>> {
     lines
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn term_lines_render_colors_and_honor_clears() {
-        let mut parser = vt100::Parser::new(4, 20, 0);
-        parser.process(b"old junk\r\n\x1b[31mred\x1b[0m plain");
-        // A screen clear must erase "old junk" — the whole point of vt100.
-        parser.process(b"\x1b[2J\x1b[H\x1b[1;32mgreenbold\x1b[0m rest");
-        let lines = term_lines(parser.screen());
-        let flat: Vec<String> = lines
-            .iter()
-            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
-            .collect();
-        assert!(flat[0].starts_with("greenbold rest"));
-        assert!(!flat.iter().any(|l| l.contains("old junk")));
-        // First span: green (indexed 2) + bold.
-        let first = &lines[0].spans[0];
-        assert_eq!(first.style.fg, Some(Color::Indexed(2)));
-        assert!(first.style.add_modifier.contains(Modifier::BOLD));
-    }
-}
-
 fn render_building(frame: &mut Frame, area: Rect, app: &App) {
     let p = app.theme.palette();
-    let status = match app.status {
+    let status = match app.engine.status {
         WatcherStatus::NotConfigured => " Building — no watcher (FAZ_MANIFEST unset) ".to_string(),
         WatcherStatus::Running => " Building — watcher running ".to_string(),
         WatcherStatus::Exited(code) => {
             let code = code.map(|c| format!(" ({c})")).unwrap_or_default();
-            match app.next_restart_at {
+            match app.engine.next_restart_at {
                 Some(at) => {
                     let secs = at
                         .saturating_duration_since(std::time::Instant::now())
@@ -661,7 +644,7 @@ fn render_building(frame: &mut Frame, area: Rect, app: &App) {
                         + 1;
                     format!(
                         " Building — watcher exited{code} — restarting in {secs}s (attempt {}) ",
-                        app.restart_attempts
+                        app.engine.restart_attempts
                     )
                 }
                 None => format!(" Building — watcher exited{code} "),
@@ -673,15 +656,16 @@ fn render_building(frame: &mut Frame, area: Rect, app: &App) {
 
     // The emulated terminal screen — clears, cursor moves, and colors behave
     // like a real terminal. Fallback: tail the ANSI-stripped ring buffer.
-    let text: Vec<Line> = match app.term_screen() {
+    let text: Vec<Line> = match app.engine.term_screen() {
         Some(screen) => term_lines(screen),
         None => app
-            .lines
+            .engine
+            .log
             .iter()
             .rev()
             .take(inner_height)
             .rev()
-            .map(|l| Line::raw(l.as_str()))
+            .map(|l| Line::raw(l.plain.as_str()))
             .collect(),
     };
     frame.render_widget(Paragraph::new(text).block(block), area);
@@ -719,4 +703,28 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
     };
     let line = Line::from(Span::styled(hints, Style::default().fg(p.muted)));
     frame.render_widget(Paragraph::new(line).style(base(&p)), area);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn term_lines_render_colors_and_honor_clears() {
+        let mut parser = vt100::Parser::new(4, 20, 0);
+        parser.process(b"old junk\r\n\x1b[31mred\x1b[0m plain");
+        // A screen clear must erase "old junk" — the whole point of vt100.
+        parser.process(b"\x1b[2J\x1b[H\x1b[1;32mgreenbold\x1b[0m rest");
+        let lines = term_lines(parser.screen());
+        let flat: Vec<String> = lines
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        assert!(flat[0].starts_with("greenbold rest"));
+        assert!(!flat.iter().any(|l| l.contains("old junk")));
+        // First span: green (indexed 2) + bold.
+        let first = &lines[0].spans[0];
+        assert_eq!(first.style.fg, Some(Color::Indexed(2)));
+        assert!(first.style.add_modifier.contains(Modifier::BOLD));
+    }
 }

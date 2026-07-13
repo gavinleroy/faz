@@ -8,7 +8,7 @@
 use std::path::Path;
 use std::process::Command;
 
-use crate::review;
+use crate::core::review;
 
 fn git(root: &Path, args: &[&str]) -> Result<String, String> {
     let out = Command::new("git")
@@ -54,8 +54,18 @@ pub fn start(root: &Path) -> i32 {
     }
     // Remember where the reviewer came from, and what HEAD was, in git's own
     // per-branch config: `end` uses these to return home and detect no-ops.
-    let _ = git(root, &["config", &format!("branch.{branch}.faz-review-base"), &base]);
-    let _ = git(root, &["config", &format!("branch.{branch}.faz-review-start"), &head]);
+    let _ = git(
+        root,
+        &["config", &format!("branch.{branch}.faz-review-base"), &base],
+    );
+    let _ = git(
+        root,
+        &[
+            "config",
+            &format!("branch.{branch}.faz-review-start"),
+            &head,
+        ],
+    );
 
     println!("on review branch `{branch}` (from `{base}`)");
     println!("leave CR comments — in $EDITOR or with faz — then run: faz review end");
@@ -74,7 +84,9 @@ pub fn end(root: &Path) -> i32 {
     }
 
     // Commit everything the reviewer touched.
-    let dirty = git(root, &["status", "--porcelain"]).map(|s| !s.is_empty()).unwrap_or(false);
+    let dirty = git(root, &["status", "--porcelain"])
+        .map(|s| !s.is_empty())
+        .unwrap_or(false);
     if dirty {
         if let Err(err) = git(root, &["add", "-A"]) {
             return fail(&err);
@@ -85,7 +97,11 @@ pub fn end(root: &Path) -> i32 {
     }
 
     // A review with nothing in it is a mistake, not a push.
-    let started_at = git(root, &["config", &format!("branch.{branch}.faz-review-start")]).ok();
+    let started_at = git(
+        root,
+        &["config", &format!("branch.{branch}.faz-review-start")],
+    )
+    .ok();
     if let Some(start) = &started_at {
         if git(root, &["rev-parse", "--short", "HEAD"]).ok().as_deref() == Some(start) {
             return fail("no review comments were added — nothing to push");
@@ -103,7 +119,11 @@ pub fn end(root: &Path) -> i32 {
         .and_then(|rest| rest.rsplit_once('-'))
         .map(|(user, _)| user.to_string())
         .unwrap_or_else(|| review::identity(root));
-    let pr = Command::new("gh")
+    // Same test seam as the ruleset install hook: `FAZ_GH` overrides the
+    // `gh` binary so pipeline tests can stub PR creation without touching
+    // the wrapped faz's baked `gh`.
+    let gh = std::env::var("FAZ_GH").unwrap_or_else(|_| "gh".to_string());
+    let pr = Command::new(gh)
         .current_dir(root)
         .args([
             "pr",
@@ -141,7 +161,11 @@ pub fn end(root: &Path) -> i32 {
     }
 
     // Take the reviewer back where they started.
-    let base = git(root, &["config", &format!("branch.{branch}.faz-review-base")]).ok();
+    let base = git(
+        root,
+        &["config", &format!("branch.{branch}.faz-review-base")],
+    )
+    .ok();
     match base.as_deref() {
         Some(base) if !base.is_empty() && base != "HEAD" => match git(root, &["switch", base]) {
             Ok(_) => println!("back on `{base}`"),

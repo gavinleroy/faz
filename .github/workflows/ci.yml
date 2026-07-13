@@ -8,25 +8,37 @@ permissions:
   contents: read
 
 jobs:
-  # Unit tests: `nix flake check` builds faz, and buildRustPackage runs
-  # `cargo test` in its check phase.
+  # Unit tests, formatter, clippy, web typecheck+biome — everything wired
+  # into `checks.<sys>` in the flake. Runs on Linux and macOS so the
+  # Darwin-specific paths (portable-pty, notify's fsevents backend, the
+  # `open` browser call, the pinned pnpm 10) aren't just theoretical.
   tests:
-    name: tests
-    runs-on: ubuntu-latest
+    name: tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: DeterminateSystems/nix-installer-action@v16
       - uses: DeterminateSystems/magic-nix-cache-action@v8
-      - name: build + cargo test
+      - name: build + cargo test + fmt + clippy + web check
         run: nix flake check -L
 
   # The consumer pipeline, end to end: a scratch project takes faz as a
   # flake input, mkFazShell materializes the GitHub enforcement files on
-  # entry, `faz status` gates on CRs, and the ruleset auto-apply hook is
-  # exercised against a stubbed gh.
+  # entry, `faz status` gates on CRs, the ruleset auto-apply hook is
+  # exercised against a stubbed gh, and `faz web` is smoke-tested with
+  # curl. Runs on both OSes so the Darwin `faz web` startup + the pnpm
+  # sandbox build both stay honest.
   pipeline:
-    name: pipeline
-    runs-on: ubuntu-latest
+    name: pipeline (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: DeterminateSystems/nix-installer-action@v16

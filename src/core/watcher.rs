@@ -10,14 +10,18 @@ use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, Pt
 // keeps guaranteed cleanup while making `q` feel instant.
 const KILL_GRACE: Duration = Duration::from_millis(200);
 
-/// Events flowing from the watcher child to the UI loop.
+/// Events flowing from the watcher child to the engine.
 pub enum WatcherEvent {
     /// Raw PTY bytes, exactly as the child wrote them — the display path
     /// feeds these to a vt100 emulator so clears/colors render faithfully.
     Chunk(Vec<u8>),
-    /// One complete output line, ANSI-stripped: the seam future structured
-    /// error parsers fold over.
-    Line(String),
+    /// One complete output line, in both forms: `ansi` keeps the escape
+    /// codes (color-preserving displays, e.g. the web log), `plain` is
+    /// stripped — the seam future structured error parsers fold over.
+    Line {
+        ansi: String,
+        plain: String,
+    },
     Exited(Option<u32>),
 }
 
@@ -63,6 +67,16 @@ impl Drop for WatcherHandle {
     }
 }
 
+/// Both faces of one output line: `ansi` verbatim (minus the newline),
+/// `plain` with escape codes stripped.
+fn frame_line(bytes: &[u8]) -> WatcherEvent {
+    let clean = strip_ansi_escapes::strip(bytes);
+    WatcherEvent::Line {
+        ansi: String::from_utf8_lossy(bytes).into_owned(),
+        plain: String::from_utf8_lossy(&clean).into_owned(),
+    }
+}
+
 /// Spawn the resident watch command under a PTY rooted at the project.
 pub fn spawn(exec: &str, cwd: &Path, rows: u16, cols: u16) -> anyhow::Result<WatcherHandle> {
     let pty = native_pty_system();
@@ -105,19 +119,14 @@ pub fn spawn(exec: &str, cwd: &Path, rows: u16, cols: u16) -> anyhow::Result<Wat
                 if line.last() == Some(&b'\r') {
                     line.pop();
                 }
-                let clean = strip_ansi_escapes::strip(&line);
-                let text = String::from_utf8_lossy(&clean).into_owned();
-                if line_tx.send(WatcherEvent::Line(text)).is_err() {
+                if line_tx.send(frame_line(&line)).is_err() {
                     return;
                 }
             }
         }
         // Flush a trailing unterminated line, if any.
         if !pending.is_empty() {
-            let clean = strip_ansi_escapes::strip(&pending);
-            let _ = line_tx.send(WatcherEvent::Line(
-                String::from_utf8_lossy(&clean).into_owned(),
-            ));
+            let _ = line_tx.send(frame_line(&pending));
         }
     });
 

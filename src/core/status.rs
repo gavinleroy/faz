@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use crate::review::{self, Kind, ReviewState};
+use crate::core::review::{self, Kind, ReviewState};
 
 pub struct Summary {
     /// user -> number of items they must act on (CR assignees + orphan authors).
@@ -77,13 +77,17 @@ pub fn run(root: &Path, json: bool) -> i32 {
     } else {
         print!("{}", render_human(&summary));
     }
-    if summary.blocking() > 0 { 1 } else { 0 }
+    if summary.blocking() > 0 {
+        1
+    } else {
+        0
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::review::{Orphan, Reply, Thread};
+    use crate::core::review::{Orphan, Reply, Thread};
     use std::path::PathBuf;
 
     fn thread(kind: Kind, author: &str, assignee: &str) -> Thread {
@@ -102,13 +106,20 @@ mod tests {
     }
 
     fn state(threads: Vec<Thread>, orphans: Vec<Orphan>) -> ReviewState {
-        ReviewState { me: "me".into(), threads, orphans }
+        ReviewState {
+            me: "me".into(),
+            threads,
+            orphans,
+        }
     }
 
     #[test]
     fn soon_and_later_are_invisible_to_status() {
         let s = summarize(&state(
-            vec![thread(Kind::CrSoon, "a", "a"), thread(Kind::CrLater, "b", "b")],
+            vec![
+                thread(Kind::CrSoon, "a", "a"),
+                thread(Kind::CrLater, "b", "b"),
+            ],
             vec![],
         ));
         assert_eq!(s.blocking(), 0);

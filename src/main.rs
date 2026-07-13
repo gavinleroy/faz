@@ -1,15 +1,13 @@
-mod app;
-mod gitreview;
-mod manifest;
-mod prefs;
-mod review;
-mod status;
-mod ui;
-mod watcher;
+mod core;
+mod tui;
+mod web;
 
 use std::path::PathBuf;
 
 use ratatui_themes::{Theme, ThemeName};
+
+use crate::core::{gitreview, manifest, review, status};
+use crate::tui::{app, prefs};
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -19,18 +17,16 @@ fn main() -> anyhow::Result<()> {
             let json = args.iter().any(|a| a == "--json");
             std::process::exit(status::run(&find_project_root(), json));
         }
-        Some("whoami") => {
-            match review::identity_source(&find_project_root()) {
-                Some((user, source)) => {
-                    println!("{user} (from {source})");
-                    std::process::exit(0);
-                }
-                None => {
-                    eprintln!("no identity — set FAZ_USER or `git config github.user`");
-                    std::process::exit(1);
-                }
+        Some("whoami") => match review::identity_source(&find_project_root()) {
+            Some((user, source)) => {
+                println!("{user} (from {source})");
+                std::process::exit(0);
             }
-        }
+            None => {
+                eprintln!("no identity — set FAZ_USER or `git config github.user`");
+                std::process::exit(1);
+            }
+        },
         Some("review") => {
             let code = match args.get(1).map(String::as_str) {
                 Some("start") => gitreview::start(&find_project_root()),
@@ -43,9 +39,22 @@ fn main() -> anyhow::Result<()> {
             };
             std::process::exit(code);
         }
+        Some("web") => {
+            let port = match parse_port(&args) {
+                Ok(port) => port,
+                Err(msg) => {
+                    eprintln!("faz web: {msg}");
+                    eprintln!("usage: faz web [--port N]");
+                    std::process::exit(2);
+                }
+            };
+            let manifest = manifest::Manifest::from_env()?;
+            return web::run(manifest, find_project_root(), port);
+        }
         Some(other) => {
             eprintln!("faz: unknown command `{other}`");
             eprintln!("usage: faz                  open the panel");
+            eprintln!("       faz web [--port N]   serve the panel as a local web app");
             eprintln!("       faz status [--json]  exit 1 if open reviews block, listing who acts");
             eprintln!("       faz whoami           print the resolved identity and its source");
             eprintln!("       faz review start|end reader workflow: branch, comment, push, PR");
@@ -81,6 +90,18 @@ fn resolve_theme() -> Theme {
     match terminal_light::luma() {
         Ok(luma) if luma <= 0.6 => Theme::new(ThemeName::CatppuccinMocha),
         _ => Theme::new(ThemeName::CatppuccinLatte),
+    }
+}
+
+/// `--port N` from the argument list; 0 (a random free port) by default.
+fn parse_port(args: &[String]) -> Result<u16, String> {
+    match args.iter().position(|a| a == "--port") {
+        None => Ok(0),
+        Some(i) => args
+            .get(i + 1)
+            .ok_or_else(|| "--port needs a value".to_string())?
+            .parse()
+            .map_err(|_| "invalid --port value".to_string()),
     }
 }
 
