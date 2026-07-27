@@ -335,11 +335,17 @@
             watcher = "cargo watch -x check";
             packages = rustToolchain ++ webToolchain;
             FAZ_WEB_DIST = "${webDist}";
+            # Keep dev builds in /tmp so long-idle checkouts don't hoard disk;
+            # macOS purges /tmp entries unused for a few days.
+            CARGO_TARGET_DIR = "/tmp/faz-target";
             shellHook = installPrecommit;
           };
           # Escape hatch: plain toolchain, usable even when faz (or the
           # SPA build) is broken — so no webDist reference here.
-          bootstrap = pkgs.mkShell { packages = rustToolchain ++ webToolchain; };
+          bootstrap = pkgs.mkShell {
+            packages = rustToolchain ++ webToolchain;
+            CARGO_TARGET_DIR = "/tmp/faz-target";
+          };
         };
 
         checks = {

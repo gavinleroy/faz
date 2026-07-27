@@ -9,6 +9,7 @@ use ratatui::crossterm::event::{
 };
 use ratatui::crossterm::terminal::supports_keyboard_enhancement;
 use ratatui::crossterm::ExecutableCommand;
+use ratatui::layout::{Position, Rect};
 use ratatui::style::Style;
 use ratatui::DefaultTerminal;
 use ratatui_textarea::{Input, TextArea, WrapMode};
@@ -63,6 +64,13 @@ pub struct App {
     pub theme_picker: Option<(usize, ThemeName)>,
     /// Some while the read-only code-context overlay is open (`x`).
     pub context_view: Option<ContextView>,
+    /// The inline context panel (wide Discussions layouts): cached so the
+    /// file isn't re-read every frame, rebuilt when the selection or the
+    /// review state changes.
+    pub side_context: Option<ContextView>,
+    side_context_key: Option<(PathBuf, usize)>,
+    /// Where the inline context panel was last drawn — routes wheel events.
+    pub side_ctx_rect: Option<Rect>,
     /// Thread index awaiting complete-confirmation (`c` pressed once).
     pending_complete: Option<usize>,
     pub notice: Option<String>,
@@ -82,6 +90,9 @@ impl App {
             enhanced_keys: false,
             theme_picker: None,
             context_view: None,
+            side_context: None,
+            side_context_key: None,
+            side_ctx_rect: None,
             pending_complete: None,
             notice: None,
             should_quit: false,
@@ -106,6 +117,7 @@ impl App {
                 // Entries may have moved; a pending confirmation must not
                 // fire on a different thread than the one it was armed for.
                 self.pending_complete = None;
+                self.invalidate_side_context();
                 let len = self.disc_entries().len();
                 self.disc_sel = self.disc_sel.min(len.saturating_sub(1));
             }
@@ -170,6 +182,17 @@ impl App {
                 cv.scroll.saturating_add(3)
             };
             return;
+        }
+        // Wheel over the inline context panel scrolls it, not the chat.
+        if let (Some(rect), Some(cv)) = (self.side_ctx_rect, self.side_context.as_mut()) {
+            if rect.contains(Position::new(mouse.column, mouse.row)) {
+                cv.scroll = if up {
+                    cv.scroll.saturating_sub(3)
+                } else {
+                    cv.scroll.saturating_add(3)
+                };
+                return;
+            }
         }
         match self.window {
             Window::Discussions => self.scroll_chat_lines(if up { 3 } else { -3 }),
@@ -438,6 +461,34 @@ impl App {
         }
     }
 
+    /// The inline context panel for the current selection (wide Discussions
+    /// layouts). Rebuilds only when the target discussion changes; None when
+    /// nothing is selected or the file cannot be read.
+    pub fn ensure_side_context(&mut self) -> Option<&mut ContextView> {
+        let key = self.jump_target()?;
+        if self.side_context_key.as_ref() != Some(&key) {
+            self.invalidate_side_context();
+            let (rows, active_row) =
+                context::file_context(&self.engine.review, &self.engine.root, &key.0, key.1)
+                    .ok()?;
+            self.side_context = Some(ContextView {
+                title: format!(" Context: {} ", key.0.display()),
+                rows,
+                scroll: usize::MAX, // centered on first render
+                active_row,
+                view_height: 0,
+            });
+            self.side_context_key = Some(key);
+        }
+        self.side_context.as_mut()
+    }
+
+    /// Drop the cached inline context (the review state changed under it).
+    fn invalidate_side_context(&mut self) {
+        self.side_context = None;
+        self.side_context_key = None;
+    }
+
     /// Move the theme-picker selection, live-previewing the theme.
     fn picker_move(&mut self, dir: i32) {
         let Some((sel, original)) = self.theme_picker else {
@@ -516,6 +567,7 @@ impl App {
     }
 
     fn after_rescan(&mut self) {
+        self.invalidate_side_context();
         let len = self.disc_entries().len();
         self.disc_sel = self.disc_sel.min(len.saturating_sub(1));
         self.chat_scroll = 0;

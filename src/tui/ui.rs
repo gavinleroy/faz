@@ -11,7 +11,7 @@ use crate::core::context::ContextRow;
 use crate::core::engine::WatcherStatus;
 use crate::core::group::ListEntry;
 use crate::core::review::{Kind, Thread};
-use crate::tui::app::{App, Window};
+use crate::tui::app::{App, ContextView, Window};
 
 /// tui-markdown's defaults are hardcoded for dark terminals (code is
 /// white-on-black, H1 sits on a cyan background). Feed it the active palette
@@ -89,6 +89,10 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     let p = app.theme.palette();
     frame.render_widget(Block::default().style(base(&p)), frame.area());
 
+    // Set again by render_discussions when the inline panel is shown; a
+    // stale rect must not keep routing wheel events after a resize/switch.
+    app.side_ctx_rect = None;
+
     render_header(frame, header, app);
     match app.window {
         Window::Discussions => render_discussions(frame, body, app),
@@ -119,8 +123,14 @@ fn render_context(frame: &mut Frame, area: Rect, app: &mut App) {
         height: area.height,
     };
     frame.render_widget(Clear, overlay);
-    let block = bordered(cv.title.clone(), &p);
-    let inner = block.inner(overlay);
+    render_context_body(frame, overlay, cv, &p);
+}
+
+/// Shared body of the context views: border, center-on-first-render,
+/// scroll clamp, and the marker/code row styling.
+fn render_context_body(frame: &mut Frame, area: Rect, cv: &mut ContextView, p: &ThemePalette) {
+    let block = bordered(cv.title.clone(), p);
+    let inner = block.inner(area);
     let inner_h = inner.height as usize;
     let inner_w = inner.width as usize;
 
@@ -166,7 +176,7 @@ fn render_context(frame: &mut Frame, area: Rect, app: &mut App) {
             )),
         })
         .collect();
-    frame.render_widget(Paragraph::new(lines).block(block), overlay);
+    frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
 /// Centered overlay listing every theme by name; the selection is already
@@ -281,12 +291,29 @@ fn title_of(text: &str) -> &str {
 /// Below this width the list/chat split stacks vertically.
 const WIDE_LAYOUT_MIN_COLS: u16 = 120;
 
+/// At this width the layout gains an inline context panel, so a discussion
+/// and its code are side-by-side without the `x` overlay round-trip.
+const CONTEXT_PANEL_MIN_COLS: u16 = 160;
+
 fn render_discussions(frame: &mut Frame, area: Rect, app: &mut App) {
-    let [list_area, chat_area] = if area.width < WIDE_LAYOUT_MIN_COLS {
-        Layout::vertical([Constraint::Percentage(35), Constraint::Min(0)]).areas(area)
+    let (list_area, chat_area, ctx_area) = if area.width >= CONTEXT_PANEL_MIN_COLS {
+        let [l, c, x] = Layout::horizontal([
+            Constraint::Length(46),
+            Constraint::Fill(3),
+            Constraint::Fill(2),
+        ])
+        .areas(area);
+        (l, c, Some(x))
+    } else if area.width < WIDE_LAYOUT_MIN_COLS {
+        let [l, c] = Layout::vertical([Constraint::Percentage(35), Constraint::Min(0)]).areas(area);
+        (l, c, None)
     } else {
-        Layout::horizontal([Constraint::Length(46), Constraint::Min(0)]).areas(area)
+        let [l, c] = Layout::horizontal([Constraint::Length(46), Constraint::Min(0)]).areas(area);
+        (l, c, None)
     };
+    if let Some(ctx_area) = ctx_area {
+        render_side_context(frame, ctx_area, app);
+    }
 
     // The unified list: Problems, then threads with your name in a marker,
     // then everything else (CR > CR-soon > CR-later inside each group).
@@ -456,6 +483,17 @@ fn render_discussions(frame: &mut Frame, area: Rect, app: &mut App) {
             ));
             frame.render_widget(Paragraph::new(hint), input_area);
         }
+    }
+}
+
+/// The inline context panel: the `x` overlay's content, kept in sync with
+/// the selected discussion. Wheel-scrollable; `x` still opens the overlay.
+fn render_side_context(frame: &mut Frame, area: Rect, app: &mut App) {
+    let p = app.theme.palette();
+    app.side_ctx_rect = Some(area);
+    match app.ensure_side_context() {
+        Some(cv) => render_context_body(frame, area, cv, &p),
+        None => frame.render_widget(bordered(" Context ".to_string(), &p), area),
     }
 }
 
