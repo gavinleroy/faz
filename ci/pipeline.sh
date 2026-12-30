@@ -7,7 +7,9 @@
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-FAZ_URL="${FAZ_URL:-git+file://$ROOT}"
+# shallow=1: actions/checkout makes a shallow clone, which Nix otherwise
+# refuses to lock ("'revCount' is not available").
+FAZ_URL="${FAZ_URL:-git+file://$ROOT?shallow=1}"
 SYS="$(nix eval --impure --raw --expr builtins.currentSystem)"
 WORK="$(mktemp -d)"
 trap '[ -n "${web_pid:-}" ] && kill "$web_pid" 2>/dev/null; rm -rf "$WORK"' EXIT
