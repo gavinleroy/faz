@@ -14,50 +14,20 @@ Faz provides three things:
 
 ## Code Review
 
-Code review is done within project comments. A review item is a `CR` comment; faz finds them in any comment syntax (`//`, `#`, `%`, `--`, `;`, `/* */`, `<!-- -->`, …) — LaTeX's `%` included, so paper reviews work exactly like code reviews across every non-ignored text file in the project.
+Code review is done within project comments. A review item is a `CR` comment:
 
 ```rust
-// CR alice: the empty case panics                    ← alice reported it; nobody in particular is asked
-// CR alice for bob: double-check the retry logic     ← alice reported it; bob must address it
-// CR-soon carol: extract this into a helper          ← not now, but soon
-// CR-someday dave: consider YAML support             ← lowest tier: ideas, future work
+// CR alice for bob: double-check the retry logic
 ```
 
-The language is not faz's own: faz parses and edits comments with [**crs**](https://github.com/mbarbin/crs), a descendant of the CR system in Jane Street's [Iron](https://github.com/janestreet/iron). What crs says is a CR, is a CR.
+The comment language is that of [**crs**](https://github.com/mbarbin/crs), which faz uses to parse and edit comments. **See the [crs README](https://github.com/mbarbin/crs#readme) for the syntax and how a review flows.** Faz adds only this:
 
-- **`CR <reporter>: <descr>`** — `<reporter>` wrote it; it is assigned to nobody.
-- **`CR <reporter> for <recipient>: <descr>`** — `<reporter>` wrote it, `<recipient>` must address it. This is the review form, and a replacement for GitHub discussions; projects may disallow merging (or pushing to `main`) while `CR` comments remain.
-- **`CR-soon`** — like a `CR` but not an immediate bug; doesn't block.
-- **`CR-someday`** — even lower precedence: feature requests, potential future architectural changes. Blocks nothing.
+- LaTeX `%` comments work too, so paper reviews work exactly like code reviews.
+- Every non-ignored text file is scanned, including files git doesn't track yet.
+- Comment text is **markdown**, rendered in the panel.
+- Completing a discussion (only its reporter or recipient may) deletes the comment: the code is the database, so a resolved review leaves nothing behind.
 
-**An `XCR` is a CR that has been addressed.** The recipient turns `CR` into `XCR`, and it becomes the *reporter's* to act on again: remove the comment, or turn it back into a `CR` to continue. The names in the header never change. The discussion itself lives inside the comment, each answer a paragraph opened by its author's name:
-
-```rust
-// XCR alice for bob: the tokenizer mishandles escaped quotes
-//
-// bob: good catch — fixed in `unescape()`, can you re-check?
-```
-
-Further rules:
-
-- A discussion is one comment: one block comment, or consecutive line comments. In line comments a new `CR`/`XCR` line starts the next discussion.
-- Comment text is **markdown** — inline code, bold, lists, and code blocks all render in the panel.
-- The panel shows a paragraph as someone's message when it opens with the name of a person who appears in some CR header (or yours); anything else stays part of the message above it.
-- A comment that looks like a CR but doesn't parse (`CR: fix me`, `CR-later bob: …`) is listed under *Problems* rather than silently ignored.
-- Completing a discussion (only the reporter or recipient may) deletes it from the source: the code is the database, so a resolved review leaves nothing behind.
-
-Notably, Faz is not enforcing anything within the code. It is merely *rendering* the information that is present within the code: the Discussions panel groups every discussion by *whose move it is* — your group first, the others alphabetically, `CR`/`XCR` → `CR-soon` → `CR-someday` within each, unassigned ones last — lets you read each discussion as a chat, reply (`r`), mark it addressed or reopen it (`a`), view the surrounding code, and complete — all without leaving the terminal. The panel updates live as files change.
-
-#### Coming from faz's old syntax
-
-Faz used to have its own dialect. In existing comments, change:
-
-| Before | Now |
-|---|---|
-| `CR-later` | `CR-someday` (the old form is reported as a problem) |
-| `XCR bob: done` on its own line, as a reply | `bob: done` as a paragraph inside the comment, and `CR` → `XCR` in the header once it's addressed |
-| `XCR bob for carol: …` to ping carol | no equivalent; write a `CR bob for carol:` |
-| `CR alice:` assigns alice | assigns nobody; write `CR alice for alice:` for a note to self |
+The Discussions panel groups every discussion by *whose move it is*, yours first. You can read each one as a chat, reply (`r`), mark it addressed or reopen it (`a`), view the surrounding code (`x`), and complete it (`c`), all without leaving the terminal. Comments that look like CRs but don't parse are listed under *Problems*. The panel updates live as files change.
 
 ### Reviewing as a Reader
 

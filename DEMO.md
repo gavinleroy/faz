@@ -31,7 +31,7 @@ the reporter's turn again:
 // gavinleroy: done — keyed on the file's mtime.
 ```
 
-Rules faz follows (the language is crs's, see the [README](README.md#code-review)):
+Rules faz follows (the language is crs's, see the [crs README](https://github.com/mbarbin/crs#readme)):
 
 - A thread is one comment. Its text is **markdown** — line structure is
   preserved, prose flows.
