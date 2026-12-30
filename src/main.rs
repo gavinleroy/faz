@@ -15,7 +15,14 @@ fn main() -> anyhow::Result<()> {
         None => {}
         Some("status") => {
             let json = args.iter().any(|a| a == "--json");
-            std::process::exit(status::run(&find_project_root(), json));
+            match status::run(&find_project_root(), json) {
+                Ok(code) => std::process::exit(code),
+                // Not 1: a gate that couldn't look is broken, not blocked.
+                Err(err) => {
+                    eprintln!("faz status: {err:#}");
+                    std::process::exit(2);
+                }
+            }
         }
         Some("whoami") => match review::identity_source(&find_project_root()) {
             Some((user, source)) => {
@@ -67,8 +74,11 @@ fn main() -> anyhow::Result<()> {
     // Before ratatui::init: the theme probe talks to the terminal directly.
     let theme = resolve_theme();
 
+    // Also before: a failed first scan should print to a normal screen.
+    let app = app::App::new(manifest, root, theme)?;
+
     let mut terminal = ratatui::init();
-    let result = app::App::new(manifest, root, theme).run(&mut terminal);
+    let result = app.run(&mut terminal);
     ratatui::restore();
     result
 }

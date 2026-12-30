@@ -3,9 +3,14 @@ import { createSignal } from "solid-js";
 export type Message = { user: string; mine: boolean; html: string };
 export type ThreadEntry = {
   type: "thread";
-  kind: "CR" | "CR-soon" | "CR-later";
-  author: string;
-  assignee: string;
+  /** The marker as written: CR, CR-soon, XCR, ... */
+  label: string;
+  /** Addressed: the marker is an XCR. */
+  addressed: boolean;
+  priority: "now" | "soon" | "someday";
+  reporter: string;
+  recipient: string | null;
+  digest: string;
   file: string;
   line: number;
   title: string;
@@ -13,15 +18,15 @@ export type ThreadEntry = {
   canComplete: boolean;
   messages: Message[];
 };
-export type OrphanEntry = {
-  type: "orphan";
-  user: string;
+export type InvalidEntry = {
+  type: "invalid";
+  problem: string;
   file: string;
   line: number;
   title: string;
   html: string;
 };
-export type Entry = ThreadEntry | OrphanEntry;
+export type Entry = ThreadEntry | InvalidEntry;
 export type Group = { label: string; entries: Entry[] };
 export type Snapshot = {
   project: string | null;
@@ -63,7 +68,7 @@ export function connect() {
       setLogLines((old) => [...old, ...msg.lines].slice(-MAX_LOG));
     }
   };
-  // CR-later claude for gavinleroy: this reconnects on a flat 1s timer with
+  // CR-someday claude for gavinleroy: this reconnects on a flat 1s timer with
   //   no backoff and no cap, so a truly-dead server sees ~one request per
   //   second forever from every open tab. The Rust watcher supervisor uses
   //   500ms doubling to a 30s cap (see `restart_delay` in `src/core/engine.rs`)
@@ -97,9 +102,10 @@ export function api(path: string, body?: unknown): Promise<Response> {
 }
 
 export function threadKey(t: ThreadEntry) {
-  return { file: t.file, line: t.line, kind: t.kind, assignee: t.assignee };
+  return { file: t.file, line: t.line, digest: t.digest };
 }
 
-export function kindClass(kind: ThreadEntry["kind"]): string {
-  return kind === "CR" ? "cr" : kind === "CR-soon" ? "soon" : "later";
+/** The CSS class coloring a thread's marker. */
+export function labelClass(t: ThreadEntry): string {
+  return t.addressed ? "addressed" : t.priority;
 }

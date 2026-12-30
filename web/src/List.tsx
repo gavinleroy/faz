@@ -1,6 +1,6 @@
 import { For, Show } from "solid-js";
 
-import { type Entry, kindClass, selected, setSelected, snapshot } from "./store";
+import { type Entry, labelClass, selected, setSelected, snapshot } from "./store";
 
 function isSelected(e: Entry): boolean {
   const sel = selected();
@@ -29,10 +29,8 @@ export default function List() {
                     when={entry.type === "thread" && (entry as Extract<Entry, { type: "thread" }>)}
                     fallback={
                       <>
-                        <span class="kind cr">✗ XCR</span>
-                        <span class="title">
-                          {(entry as Extract<Entry, { type: "orphan" }>).user} without preceding CR
-                        </span>
+                        <span class="kind now">✗ invalid</span>
+                        <span class="title">{entry.title}</span>
                       </>
                     }
                   >
@@ -41,8 +39,8 @@ export default function List() {
                         <span class="dot" classList={{ on: t().concerns }}>
                           ●
                         </span>
-                        <span class={`kind ${kindClass(t().kind)}`}>{t().kind}</span>
-                        <span class="assignee">{t().assignee}</span>
+                        <span class={`kind ${labelClass(t())}`}>{t().label}</span>
+                        <span class="reporter">{t().reporter}</span>
                         <span class="title">{t().title}</span>
                       </>
                     )}

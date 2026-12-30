@@ -4,6 +4,7 @@
 //! the web panel share one engine.
 
 pub mod context;
+pub mod crs;
 pub mod engine;
 pub mod gitreview;
 pub mod group;

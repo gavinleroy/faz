@@ -558,7 +558,6 @@ dependencies = [
  "ratatui",
  "ratatui-textarea",
  "ratatui-themes",
- "regex",
  "serde",
  "serde_json",
  "strip-ansi-escapes",

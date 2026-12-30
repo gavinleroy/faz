@@ -62,6 +62,7 @@ fn router(shared: Arc<Shared>) -> Router {
         .route("/api/state", get(api_state))
         .route("/api/context", get(api_context))
         .route("/api/reply", post(api_reply))
+        .route("/api/toggle", post(api_toggle))
         .route("/api/complete", post(api_complete))
         .route("/ws", get(ws_upgrade))
         .layer(middleware::from_fn_with_state(Arc::clone(&shared), auth))
@@ -119,28 +120,23 @@ async fn api_context(State(shared): State<Arc<Shared>>, Query(q): Query<ContextQ
 }
 
 /// How the SPA names a thread across the wire. Indices go stale the moment
-/// a rescan splices; this key survives everything except the thread itself
-/// moving — and then the on-disk marker validation is the last guard.
+/// a rescan splices; this key survives everything except the comment itself
+/// changing — and then the check against the file is the last guard.
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct ThreadKey {
     file: PathBuf,
     line: usize,
-    kind: String,
-    assignee: String,
+    digest: String,
 }
 
 fn resolve<'a>(review: &'a ReviewState, key: &ThreadKey) -> Option<&'a Thread> {
-    review.threads.iter().find(|t| {
-        t.file == key.file
-            && t.line == key.line
-            && t.kind.label() == key.kind
-            && t.assignee == key.assignee
-    })
+    review
+        .threads
+        .iter()
+        .find(|t| t.file == key.file && t.line == key.line && t.digest == key.digest)
 }
 
 #[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 struct ReplyRequest {
     #[serde(flatten)]
     key: ThreadKey,
@@ -149,68 +145,62 @@ struct ReplyRequest {
 
 const NO_IDENTITY: &str = "no identity — set FAZ_USER or `git config github.user`";
 
+/// The shape every mutation shares: needs an identity and a live thread, then
+/// edits the source, rescans the file, and pushes a fresh snapshot.
+fn mutate(
+    shared: &Shared,
+    key: &ThreadKey,
+    edit: impl FnOnce(&Path, &Thread, &str) -> Result<(), (StatusCode, String)>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    {
+        let mut engine = shared.engine.lock().unwrap();
+        let me = engine.review.me.clone();
+        if me.is_empty() {
+            return Err((StatusCode::FORBIDDEN, NO_IDENTITY.into()));
+        }
+        let thread = resolve(&engine.review, key)
+            .cloned()
+            .ok_or_else(|| conflict("thread moved — refresh and retry"))?;
+        edit(&engine.root, &thread, &me)?;
+        engine.rescan_file(&thread.file).map_err(conflict)?;
+    }
+    shared.bump_snapshot();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn conflict(err: impl std::fmt::Display) -> (StatusCode, String) {
+    (StatusCode::CONFLICT, err.to_string())
+}
+
 async fn api_reply(State(shared): State<Arc<Shared>>, Json(req): Json<ReplyRequest>) -> Response {
     if req.text.trim().is_empty() {
         return (StatusCode::BAD_REQUEST, "empty reply").into_response();
     }
-    let result = {
-        let mut engine = shared.engine.lock().unwrap();
-        let me = engine.review.me.clone();
-        if me.is_empty() {
-            return (StatusCode::FORBIDDEN, NO_IDENTITY).into_response();
-        }
-        let Some(thread) = resolve(&engine.review, &req.key).cloned() else {
-            return (StatusCode::CONFLICT, "thread moved — refresh and retry").into_response();
-        };
-        let result = review::append_reply(&engine.root, &thread, &me, &req.text);
-        if result.is_ok() {
-            engine.rescan_file(&thread.file);
-        }
-        result
-    };
-    match result {
-        Ok(()) => {
-            shared.bump_snapshot();
-            StatusCode::NO_CONTENT.into_response()
-        }
-        Err(err) => (StatusCode::CONFLICT, err.to_string()).into_response(),
-    }
+    mutate(&shared, &req.key, |root, thread, me| {
+        review::append_reply(root, thread, me, &req.text).map_err(conflict)
+    })
+    .into_response()
+}
+
+/// Mark a CR as addressed, or reopen an XCR.
+async fn api_toggle(State(shared): State<Arc<Shared>>, Json(key): Json<ThreadKey>) -> Response {
+    mutate(&shared, &key, |root, thread, _| {
+        review::toggle_status(root, thread)
+            .map(|_| ())
+            .map_err(conflict)
+    })
+    .into_response()
 }
 
 async fn api_complete(State(shared): State<Arc<Shared>>, Json(key): Json<ThreadKey>) -> Response {
-    let result = {
-        let mut engine = shared.engine.lock().unwrap();
-        let me = engine.review.me.clone();
-        if me.is_empty() {
-            return (StatusCode::FORBIDDEN, NO_IDENTITY).into_response();
+    mutate(&shared, &key, |root, thread, me| {
+        // Same rule as the TUI.
+        if !thread.can_complete(me) {
+            return Err((StatusCode::FORBIDDEN, thread.complete_refusal()));
         }
-        let Some(thread) = resolve(&engine.review, &key).cloned() else {
-            return (StatusCode::CONFLICT, "thread moved — refresh and retry").into_response();
-        };
-        // Same rule as the TUI: only the owner or the assignee completes.
-        if thread.author != me && thread.assignee != me {
-            return (
-                StatusCode::FORBIDDEN,
-                format!(
-                    "only {} or {} can complete this CR",
-                    thread.author, thread.assignee
-                ),
-            )
-                .into_response();
-        }
-        let result = review::complete_thread(&engine.root, &thread);
-        if result.is_ok() {
-            engine.rescan_file(&thread.file);
-        }
-        result
-    };
-    match result {
-        Ok(()) => {
-            shared.bump_snapshot();
-            StatusCode::NO_CONTENT.into_response()
-        }
-        Err(err) => (StatusCode::CONFLICT, err.to_string()).into_response(),
-    }
+        review::complete_thread(root, thread).map_err(conflict)
+    })
+    .into_response()
 }
 
 async fn ws_upgrade(State(shared): State<Arc<Shared>>, ws: WebSocketUpgrade) -> Response {
@@ -373,48 +363,27 @@ fn open_browser(url: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::review::Kind;
-
-    fn thread(file: &str, line: usize, kind: Kind, assignee: &str) -> Thread {
-        Thread {
-            kind,
-            assignee: assignee.into(),
-            author: "alice".into(),
-            file: PathBuf::from(file),
-            line,
-            last_line: line,
-            indent: String::new(),
-            leader: "//".into(),
-            body: "x".into(),
-            replies: vec![],
-        }
-    }
-
-    fn key(file: &str, line: usize, kind: &str, assignee: &str) -> ThreadKey {
-        ThreadKey {
-            file: PathBuf::from(file),
-            line,
-            kind: kind.into(),
-            assignee: assignee.into(),
-        }
-    }
+    use crate::core::review::test_thread;
 
     #[test]
     fn thread_keys_resolve_exactly() {
         let review = ReviewState {
-            me: "bob".into(),
-            threads: vec![
-                thread("a.rs", 3, Kind::Cr, "bob"),
-                thread("a.rs", 9, Kind::CrSoon, "bob"),
-            ],
-            orphans: vec![],
+            threads: vec![test_thread("CR", "alice", Some("bob"))],
+            ..ReviewState::default()
         };
-        assert!(resolve(&review, &key("a.rs", 3, "CR", "bob")).is_some());
+        let hit = |file: &str, line, digest: &str| {
+            let key = ThreadKey {
+                file: file.into(),
+                line,
+                digest: digest.into(),
+            };
+            resolve(&review, &key).is_some()
+        };
+        assert!(hit("f.rs", 1, "d"));
         // Any drifted field misses: the client must refresh, not guess.
-        assert!(resolve(&review, &key("a.rs", 4, "CR", "bob")).is_none());
-        assert!(resolve(&review, &key("a.rs", 3, "CR-soon", "bob")).is_none());
-        assert!(resolve(&review, &key("a.rs", 3, "CR", "carol")).is_none());
-        assert!(resolve(&review, &key("b.rs", 3, "CR", "bob")).is_none());
+        assert!(!hit("f.rs", 2, "d"));
+        assert!(!hit("f.rs", 1, "e"));
+        assert!(!hit("g.rs", 1, "d"));
     }
 
     #[test]

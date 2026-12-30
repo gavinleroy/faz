@@ -5,8 +5,8 @@ import Context from "./Context";
 import {
   api,
   type Entry,
-  kindClass,
-  type OrphanEntry,
+  type InvalidEntry,
+  labelClass,
   selected,
   snapshot,
   type ThreadEntry,
@@ -54,6 +54,17 @@ export default function Chat() {
     }
   }
 
+  async function toggle(t: ThreadEntry) {
+    if (submitting()) return;
+    setSubmitting(true);
+    try {
+      const res = await api("/api/toggle", threadKey(t));
+      setError(res.ok ? null : await res.text());
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
   async function completeConfirmed() {
     const t = pendingComplete();
     if (!t || submitting()) return;
@@ -72,7 +83,7 @@ export default function Chat() {
   }
 
   const asThread = (e: Entry | null) => (e?.type === "thread" ? (e as ThreadEntry) : null);
-  const asOrphan = (e: Entry | null) => (e?.type === "orphan" ? (e as OrphanEntry) : null);
+  const asInvalid = (e: Entry | null) => (e?.type === "invalid" ? (e as InvalidEntry) : null);
 
   return (
     <div class="chat">
@@ -81,9 +92,9 @@ export default function Chat() {
           {(t) => (
             <>
               <div class="chat-head">
-                <span class={`kind ${kindClass(t().kind)}`}>{t().kind}</span>
+                <span class={`kind ${labelClass(t())}`}>{t().label}</span>
                 <span class="who">
-                  {t().author === t().assignee ? t().author : `${t().author} → ${t().assignee}`}
+                  {t().recipient ? `${t().reporter} → ${t().recipient}` : t().reporter}
                 </span>
                 <span class="loc muted">
                   {t().file}:{t().line}
@@ -95,6 +106,20 @@ export default function Chat() {
                 >
                   context
                 </button>
+                <Show when={signedIn()}>
+                  <button
+                    type="button"
+                    title={
+                      t().addressed
+                        ? "turn the XCR back into a CR"
+                        : `mark as an XCR, handing it back to ${t().reporter}`
+                    }
+                    onClick={() => void toggle(t())}
+                    disabled={submitting()}
+                  >
+                    {t().addressed ? "reopen" : "addressed"}
+                  </button>
+                </Show>
                 <Show when={t().canComplete}>
                   <button
                     type="button"
@@ -151,17 +176,14 @@ export default function Chat() {
             </>
           )}
         </Show>
-        <Show when={asOrphan(selected())}>
+        <Show when={asInvalid(selected())}>
           {(o) => (
-            <div class="orphan-info">
+            <div class="invalid-info">
               <p class="error">
-                ✗ orphan XCR by {o().user} — {o().file}:{o().line}
+                ✗ invalid CR — {o().file}:{o().line}
               </p>
               <div class="bubble" innerHTML={o().html} />
-              <p class="muted">
-                An XCR must sit on the line directly under a CR (same comment style). Attach it to
-                its CR or remove it in your editor.
-              </p>
+              <p class="muted">{o().problem}</p>
               <button type="button" onClick={() => setContext({ file: o().file, line: o().line })}>
                 context
               </button>

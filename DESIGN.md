@@ -21,12 +21,12 @@ serves. The boundary is checkable: nothing in `src/core/` imports ratatui or axu
 Two windows, cycled with ←/→ (the To Do window was folded into Discussions — one list,
 grouped by who it concerns):
 
-- **Discussions** — every CR thread as an iMessage-style chat, grouped:
-  `Problems` (orphan XCRs, selectable rows with an info pane) → `For you` (your name in a
-  marker: assignee, author, or the target of an `XCR <who> for <you>:`
-  mention — a reply's `for` clause *pings* someone into the thread) → `Everything else`.
-  CR > CR-soon > CR-later within each group. For-you rows carry a warning-colored `●`, and
-  the header tab shows an `●N` attention badge visible from any window.
+- **Discussions** — every CR as an iMessage-style chat, grouped:
+  `Problems` (comments crs can't parse, selectable rows with an info pane) → you → everyone
+  else alphabetically → `Unassigned`. A CR sits with whoever's move it is: its recipient, or
+  its reporter once it is an XCR. `CR`/`XCR` > `CR-soon` > `CR-someday` within each group.
+  Rows naming you carry a warning-colored `●`, and the header tab shows an `●N` attention
+  badge visible from any window.
 - **Building** — streams the raw output of a project-defined *watch command* (PTY).
 
 Keys: ←/→ cycle window · ↑/↓ select · Enter/`e` `$EDITOR` · `r` reply
@@ -51,7 +51,7 @@ the alternate screen — trackpad scrolling used to change the selection). Wheel
 thread in Discussions (the reply editor is a separate layout region, so it stays pinned while
 composing), moves the selection in To Do, navigates the theme picker. Trade-off: native
 text selection needs Shift/Option held. Kind colors map to palette semantics: CR=error,
-CR-soon=warning, CR-later=info; selection uses the palette's selection color; chat messages
+XCR=success, CR-soon=warning, CR-someday=info; selection uses the palette's selection color; chat messages
 are outlined rounded bubbles (accent border for yours, muted for others — outline, not fill,
 per review feedback). Note: themes required ratatui 0.30 (ratatui-themes
 builds on ratatui-core; 0.29's Color is a different type).
@@ -147,34 +147,42 @@ Building window:
 
 ## Review windows — settled 2026-07-02
 
-Syntax (extending README): `CR <author>: <descr>` (the writer is *both* author and
-assignee — a tracked note-to-self; writing someone else's name is a misuse) or the
-two-name form `CR <author> for <assignee>: <descr>` (author raised it, assignee addresses);
-replies `XCR <user>: <comment>`; plus `CR-soon` and `CR-later` tiers.
+**The CR language is [crs](https://github.com/mbarbin/crs)'s** (since 2026-12-30; faz's own
+dialect before that). Faz holds no grammar: `src/core/crs.rs` runs `faz-crs`
+(`crs-bridge/faz_crs.ml`), a small OCaml executable linked against the `crs.crs-parser`,
+`crs.cr-comment` and `file-rewriter` libraries.
 
-- **Detection**: line regex requiring a comment leader (`//`, `#`, `--`, `;`, `*`, `/*`, `<!--`)
-  before the marker — language-agnostic without a parser, no false positives from strings or
-  prose. Usernames: `[A-Za-z0-9._-]+`, compared lowercased. Tree-sitter is the fidelity
-  upgrade path. Binary files (NUL byte) and files > 512 KB are skipped; walking respects
-  `.gitignore` (works without git too).
-- **Threading**: a thread is a CR plus XCRs on *immediately following* comment lines; plain
-  comment lines continue the previous entry's text; a blank comment line keeps the block open.
-  Continuations and replies must use the *same comment-leader family* as the opener (`/*`
-  accepts `*`) — otherwise code like `*p = f();` or `#include` under a `// CR` would be
-  swallowed as thread text. An XCR preceded by blank space or code is a **bug in the code** —
-  surfaced as an error ("Problems" section), never silently attached to an earlier thread.
-- **Identity** (who is "me" — used for To Do matching *and* signing written XCRs): the
+- **Why a bridge and not the `crs` CLI**: the CLI can list CRs (`crs grep --sexp`) but has no
+  editing commands, and it only sees git-tracked files, while faz must show CRs in brand-new
+  ones. The libraries expose what is needed: parsing one file, and the exact location of every
+  header element.
+- **Protocol**: `parse ROOT` takes NUL-separated paths and prints JSON;
+  `reply|status|remove FILE LINE DIGEST …` prints the edited file, which faz writes. `DIGEST`
+  is crs's digest of the comment, so a comment that changed since the scan is refused.
+  After a reply the result is parsed again, and refused if the comment no longer reads as the
+  old text plus the reply (a `*/` or a CR marker in the draft).
+- **Two adaptations**, both in the bridge. (1) crs has no `%` comments, which LaTeX reviews
+  need: files containing `%` are parsed a second time with `%` and `#` exchanged, which keeps
+  every offset valid. Upstream support would remove this. (2) To crs, consecutive line comments
+  are one comment, so a CR directly under another is also part of the first one's text; faz
+  ends each CR where the next begins, so completing one never deletes its neighbor.
+- **Meaning**: `CR a:` is unassigned; `CR a for b:` is b's; `XCR a for b:` is addressed and a's
+  again. An XCR is a state, not a reply. Soon/someday never block; XCRs and invalid CRs do.
+- **Messages**: crs leaves the text free-form. For the chat view only, a paragraph opening with
+  `name:` starts a new message when `name` appears in some CR header or is you.
+- **Packaging**: `nix/crs.nix` builds crs and the dependencies nixpkgs lacks from their opam
+  release tarballs. The bridge's path is compiled into faz (`FAZ_CRS_BUILTIN`); `FAZ_CRS`
+  overrides it. If it can't run, `faz status` exits 2 rather than reporting no reviews.
+- **Identity** (who is "me" — used for attention *and* signing replies): the
   GitHub username, since that's the name teammates address you by in CR tags. Resolution:
   `FAZ_USER` env var (explicit override) > `git config github.user` > the gh CLI's logged-in
   account (`~/.config/gh/hosts.yml`, no network) > `git config user.name` (first token) >
   `$USER`; always lowercased. Authorship is always explicit in the marker — the writer
   names themselves — so no `git blame` inference exists anywhere.
-- **Attention** ("For you") = your name anywhere in the thread's markers: assignee
-  (`CR you:` / `CR a for you:`), author (`CR you:` / `CR you for b:`), or mentioned by a reply
-  (`XCR someone for you:` — the reply-`for` is a ping that pulls you in). Marker-based and
-  deterministic; no read-state needed.
+- **Attention** = your name in the header, as reporter or recipient. Deterministic; no
+  read-state needed.
 - **Discussions** = all threads (left list) + chat of the selected thread (right): your
-  messages right-aligned, others left-aligned; header shows `author → assignee` and file:line.
+  messages right-aligned, others left-aligned; header shows `reporter → recipient` and file:line.
 - **Jump**: `e` (and Enter in Discussions) suspends the TUI, runs `$EDITOR +<line> '<file>'`
   via `sh -c` (so EDITOR values with flags work), resumes, and rescans. Editors not accepting
   `+line` (VS Code's `-g file:line`) need a shim for now.
@@ -185,13 +193,10 @@ replies `XCR <user>: <comment>`; plus `CR-soon` and `CR-later` tiers.
   instead). Shift+Enter and Cmd+Enter work in terminals speaking the kitty keyboard protocol
   (faz enables it when `supports_keyboard_enhancement` says so — Ghostty, kitty, WezTerm,
   iTerm2 3.5+); Alt+Enter (ESC CR) works everywhere and is the advertised key on legacy
-  terminals. Esc cancels. Sending writes
-  `<indent><leader> XCR <me>: <text>` directly after the thread's last line, reusing the
-  thread's own comment style (`/* ... */` and `<!-- ... -->` get closers so the written line
-  stays a valid comment). Before writing, faz re-validates that the CR marker is still on its
-  scanned line — if the file moved underneath, it refuses and asks for a rescan rather than
-  corrupting code. Known edge: replying to a CR on a bare-`*` line inside a block comment
-  assumes the block continues past it.
+  terminals. Esc cancels. Sending appends
+  a blank comment line and a `<me>: <text>` paragraph to the comment, reusing its own style
+  (line leader, `*` margin, or the indentation of a block comment, before its closer).
+- **Addressed / reopen** (`a` in Discussions): switches the marker between `CR` and `XCR`.
 - **Markdown**: comment text *is* markdown. The scanner preserves line structure
   (continuations join with newlines; blank comment lines are paragraph breaks), and the chat
   renders it via `tui-markdown` inside the bubbles, with a theme-mapped `StyleSheet`
@@ -199,14 +204,11 @@ replies `XCR <user>: <comment>`; plus `CR-soon` and `CR-later` tiers.
   muted italic) — the crate's defaults are dark-terminal-only (code white-on-black). This supersedes the earlier
   join-with-spaces rule the right way: prose continuation lines are CommonMark soft breaks
   (they flow like a single line), while lists/headings/code keep their structure. Multi-line
-  replies are written as comment continuation lines (one per draft line); `/* */` and
-  `<!-- -->` threads stay single-line (a closer per line would be noise). A reply line that
-  would itself parse as a CR/XCR marker is rejected before writing.
-- **Complete** (`c` in Discussions): deletes the whole thread — CR line, continuations,
-  every XCR — from the source file. Permission: only the thread's *owner* (explicit
-  named author) or its *assignee*; anyone else gets a refusal
+  replies are written one comment line per draft line.
+- **Complete** (`c` in Discussions): deletes the whole comment from the source
+  file. Permission: only the *reporter* or the *recipient*; anyone else gets a refusal
   notice. Two-step confirm (`c` then `c` again; any other key cancels) since it deletes
-  source lines. Same moved-marker validation as replies before writing.
+  source lines. Same digest check as replies before writing.
 - **Context view** (`x` in Discussions): full-body *read-only* overlay of the thread's file,
   opened centered on the discussion. Comment lines of every discussion are collapsed to 💬
   markers — the active one is a full-width band in the theme's *warning* color (yellow in
@@ -259,3 +261,4 @@ replies `XCR <user>: <comment>`; plus `CR-soon` and `CR-later` tiers.
 | 2026-07-13 | Commit gates for the web stack. SPA is **TypeScript strict** (`tsc --noEmit`) + **Biome 2.4.15** (formatter + linter — matched to nixpkgs so no npm/nix version drift). `hooks/pre-commit` (tracked) runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `pnpm check` (biome + tsc) — auto-installed into `.git/hooks/pre-commit` by `mkFazShell`'s `shellHook = installPrecommit`, same install-if-missing / warn-on-drift / never-clobber treatment as `installGithubActions`. `lib.installPrecommit` exported for consumers. `checks.<sys>` grew `fmt`, `clippy`, `web` (overrides of `faz-unwrapped` / `webDist` with a different check/build phase), so `nix flake check` — and therefore GitHub CI, which runs it — fails on any regression a developer bypasses locally. `<dialog>` for Context modal (native Escape + backdrop-click, one biome-ignore for the false-positive click-key-events rule); other a11y warnings fixed (button types, drawer header as `<button>`). |
 | 2026-07-13 | `faz web` + the core split. Crate re-laid as module layers (`src/core` / `src/tui` / `src/web` — not a workspace, per "simple first"): `Engine` extracted from app.rs (supervision, vt100, `LogLine` ring w/ monotonic `seq`, debounced auto-rescan, `hold_rescan` for composing frontends); `Engine::tick() -> Ticked{review,log,status,error}` is the whole frontend contract. `WatcherEvent::Line` now carries `ansi`+`plain` (colors for the web log; `plain` stays the parser seam). Web: axum + tokio on **127.0.0.1** with a per-run token (`x-faz-token` header; `?token=` for the WS and the page link) since the API writes source files; snapshot JSON with markdown rendered server-side (pulldown-cmark, raw HTML demoted to text — XSS); WS pushes snapshot-on-generation + incremental log lines (ansi-to-html); mutations address threads by `{file,line,kind,assignee}` → 409 on drift (on-disk marker validation stays the last guard); complete gated to owner/assignee, confirm client-side; SIGINT+SIGTERM → `stop_watcher()` (Arc'd engine has no reliable Drop at exit). Building pane on the web is a **log, not a terminal** (user decision — vt100 grid stays TUI-only; no xterm.js, no vendored JS). SPA = SolidJS + vite + **pnpm** (user choice) in `web/`, built via `pnpm.fetchDeps`, served at *runtime* through `FAZ_WEB_DIST` baked by wrapProgram (the FAZ_MANIFEST pattern; rust-embed rejected — SPA edits re-wrap, never recompile, and `cargo test` needs no assets). Dev loop: `faz web --port 7343` + `pnpm dev` (vite proxies /api,/ws). ci/pipeline.sh gained a web smoke (401 w/o token, state lists thread, reply writes XCR, complete deletes). |
 | 2026-07-04 | Claude CR skill shipped as a Nix artifact (concrete file `skill/SKILL.md`, `gh/`-style — real markdown, editable/lintable). `lib.fazSkill` (writeText) + `lib.installClaudeSkill` (shellHook from `skill/install.sh`, `@skill@` spliced): materializes `.claude/skills/faz-cr/SKILL.md` (install-if-missing, warn-on-drift, never clobber) AND appends `.claude/skills/faz-cr/` to `.fazignore` (the skill demonstrates markers — same pollution problem as README/DEMO; trailing-newline-safe append). Scope (user decision): the agent **participates** — reads CRs addressed to it, replies with XCR, authors correct CRs — but **never** completes/deletes a thread (deletes source; a human's call) and **never** runs `faz status` to police the gate. `lib.installFaz = installGithubActions + installClaudeSkill` = one hook for everything; granular hooks kept. `skill/` added to faz's own `.fazignore`. |
+| 2026-12-30 | CR language replaced by **crs** (user decision: faz's dialect was subtly wrong). XCR = addressed state instead of a reply line; discussions live inside one comment; `CR a:` unassigned instead of self-assigned; `CR-later` → `CR-someday`; reply pings dropped; comments that don't parse block and are listed under Problems (replaces orphan XCRs); `(* *)` and end-of-line comments now found. Bridge executable over the crs libraries rather than the CLI (no editing, tracked files only) or a Rust port (another dialect to drift). `faz status --json`: `orphans` → `xcr` + `invalid`. |
