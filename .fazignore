@@ -3,6 +3,7 @@
 # are not real review items.
 README.md
 DEMO.md
+DESIGN.md
 demo/
 ci/
 skill/

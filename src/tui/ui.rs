@@ -10,8 +10,10 @@ use tui_markdown::{Options as MdOptions, StyleSheet};
 use crate::core::context::ContextRow;
 use crate::core::engine::WatcherStatus;
 use crate::core::group::ListEntry;
-use crate::core::review::{Kind, Thread};
-use crate::tui::app::{App, Window};
+use std::collections::BTreeSet;
+
+use crate::core::review::{Priority, Status, Thread};
+use crate::tui::app::{App, ContextView, Window};
 
 /// tui-markdown's defaults are hardcoded for dark terminals (code is
 /// white-on-black, H1 sits on a cyan background). Feed it the active palette
@@ -89,6 +91,10 @@ pub fn render(frame: &mut Frame, app: &mut App) {
     let p = app.theme.palette();
     frame.render_widget(Block::default().style(base(&p)), frame.area());
 
+    // Set again by render_discussions when the inline panel is shown; a
+    // stale rect must not keep routing wheel events after a resize/switch.
+    app.side_ctx_rect = None;
+
     render_header(frame, header, app);
     match app.window {
         Window::Discussions => render_discussions(frame, body, app),
@@ -119,8 +125,14 @@ fn render_context(frame: &mut Frame, area: Rect, app: &mut App) {
         height: area.height,
     };
     frame.render_widget(Clear, overlay);
-    let block = bordered(cv.title.clone(), &p);
-    let inner = block.inner(overlay);
+    render_context_body(frame, overlay, cv, &p);
+}
+
+/// Shared body of the context views: border, center-on-first-render,
+/// scroll clamp, and the marker/code row styling.
+fn render_context_body(frame: &mut Frame, area: Rect, cv: &mut ContextView, p: &ThemePalette) {
+    let block = bordered(cv.title.clone(), p);
+    let inner = block.inner(area);
     let inner_h = inner.height as usize;
     let inner_w = inner.width as usize;
 
@@ -166,7 +178,7 @@ fn render_context(frame: &mut Frame, area: Rect, app: &mut App) {
             )),
         })
         .collect();
-    frame.render_widget(Paragraph::new(lines).block(block), overlay);
+    frame.render_widget(Paragraph::new(lines).block(block), area);
 }
 
 /// Centered overlay listing every theme by name; the selection is already
@@ -257,13 +269,17 @@ fn render_header(frame: &mut Frame, area: Rect, app: &App) {
     frame.render_widget(Paragraph::new(line).style(base(&p)), area);
 }
 
-fn kind_span(kind: Kind, p: &ThemePalette) -> Span<'static> {
-    let color = match kind {
-        Kind::Cr => p.error,
-        Kind::CrSoon => p.warning,
-        Kind::CrLater => p.info,
+fn label_span(thread: &Thread, p: &ThemePalette) -> Span<'static> {
+    let color = match (thread.status, thread.priority()) {
+        (Status::Xcr, _) => p.success,
+        (Status::Cr, Priority::Now) => p.error,
+        (Status::Cr, Priority::Soon) => p.warning,
+        (Status::Cr, Priority::Someday) => p.info,
     };
-    Span::styled(format!("{:<8}", kind.label()), Style::default().fg(color))
+    Span::styled(
+        format!("{:<10}", thread.label()),
+        Style::default().fg(color),
+    )
 }
 
 fn location(thread: &Thread) -> String {
@@ -281,15 +297,32 @@ fn title_of(text: &str) -> &str {
 /// Below this width the list/chat split stacks vertically.
 const WIDE_LAYOUT_MIN_COLS: u16 = 120;
 
+/// At this width the layout gains an inline context panel, so a discussion
+/// and its code are side-by-side without the `x` overlay round-trip.
+const CONTEXT_PANEL_MIN_COLS: u16 = 160;
+
 fn render_discussions(frame: &mut Frame, area: Rect, app: &mut App) {
-    let [list_area, chat_area] = if area.width < WIDE_LAYOUT_MIN_COLS {
-        Layout::vertical([Constraint::Percentage(35), Constraint::Min(0)]).areas(area)
+    let (list_area, chat_area, ctx_area) = if area.width >= CONTEXT_PANEL_MIN_COLS {
+        let [l, c, x] = Layout::horizontal([
+            Constraint::Length(46),
+            Constraint::Fill(3),
+            Constraint::Fill(2),
+        ])
+        .areas(area);
+        (l, c, Some(x))
+    } else if area.width < WIDE_LAYOUT_MIN_COLS {
+        let [l, c] = Layout::vertical([Constraint::Percentage(35), Constraint::Min(0)]).areas(area);
+        (l, c, None)
     } else {
-        Layout::horizontal([Constraint::Length(46), Constraint::Min(0)]).areas(area)
+        let [l, c] = Layout::horizontal([Constraint::Length(46), Constraint::Min(0)]).areas(area);
+        (l, c, None)
     };
+    if let Some(ctx_area) = ctx_area {
+        render_side_context(frame, ctx_area, app);
+    }
 
     // The unified list: Problems, then threads with your name in a marker,
-    // then everything else (CR > CR-soon > CR-later inside each group).
+    // then everything else (CR > CR-soon > CR-someday inside each group).
     let p = app.theme.palette();
     // Who faz thinks you are, always visible; unset identity says so loudly.
     let me_label = if app.engine.review.me.is_empty() {
@@ -329,12 +362,12 @@ fn render_discussions(frame: &mut Frame, area: Rect, app: &mut App) {
                 Style::default()
             };
             let line = match entry {
-                ListEntry::Orphan(i) => {
-                    let o = &app.engine.review.orphans[*i];
+                ListEntry::Invalid(i) => {
+                    let o = &app.engine.review.invalid[*i];
                     Line::from(vec![
                         Span::styled("✗ ", Style::default().fg(p.error)),
                         Span::styled(
-                            format!("XCR {} without preceding CR", o.user),
+                            format!("invalid: {}", title_of(&o.text)),
                             Style::default().fg(p.error),
                         ),
                     ])
@@ -344,16 +377,15 @@ fn render_discussions(frame: &mut Frame, area: Rect, app: &mut App) {
                     let t = &app.engine.review.threads[*i];
                     // The attention dot: your name is in this thread's
                     // markers — it follows the thread into any group.
-                    let dot =
-                        if t.concerns(&app.engine.review.me) && !app.engine.review.me.is_empty() {
-                            Span::styled("● ", Style::default().fg(p.warning))
-                        } else {
-                            Span::raw("  ")
-                        };
+                    let dot = if t.concerns(&app.engine.review.me) {
+                        Span::styled("● ", Style::default().fg(p.warning))
+                    } else {
+                        Span::raw("  ")
+                    };
                     Line::from(vec![
                         dot,
-                        kind_span(t.kind, &p),
-                        Span::raw(format!(" {}  {}", t.assignee, title_of(&t.body))),
+                        label_span(t, &p),
+                        Span::raw(format!(" {}  {}", t.reporter, title_of(&t.body))),
                     ])
                     .style(row_style)
                 }
@@ -392,30 +424,32 @@ fn render_discussions(frame: &mut Frame, area: Rect, app: &mut App) {
     let lines = match selected {
         Some(ListEntry::Thread(i)) => {
             let thread = &app.engine.review.threads[i];
-            chat_lines(thread, &app.engine.review.me, msg_area.width, &p)
+            let review = &app.engine.review;
+            chat_lines(
+                thread,
+                &review.me,
+                &review.known_users(),
+                msg_area.width,
+                &p,
+            )
         }
-        // Orphans have no thread: explain instead of chatting.
-        Some(ListEntry::Orphan(i)) => {
-            let o = &app.engine.review.orphans[i];
+        // Nothing to chat about: explain instead.
+        Some(ListEntry::Invalid(i)) => {
+            let o = &app.engine.review.invalid[i];
             vec![
                 Line::from(Span::styled(
-                    format!(
-                        "✗ orphan XCR by {}   {}:{}",
-                        o.user,
-                        o.file.display(),
-                        o.line
-                    ),
+                    format!("✗ invalid CR   {}:{}", o.file.display(), o.line),
                     Style::default().fg(p.error),
                 )),
                 Line::default(),
                 Line::raw(format!("“{}”", title_of(&o.text))),
                 Line::default(),
                 Line::from(Span::styled(
-                    "An XCR must sit on the line directly under a CR (same comment style).",
+                    o.problem.clone(),
                     Style::default().fg(p.muted),
                 )),
                 Line::from(Span::styled(
-                    "Attach it to its CR or remove it — e opens $EDITOR, x shows context.",
+                    "Fix or reword it — e opens $EDITOR, x shows context.",
                     Style::default().fg(p.muted),
                 )),
             ]
@@ -459,18 +493,33 @@ fn render_discussions(frame: &mut Frame, area: Rect, app: &mut App) {
     }
 }
 
-fn chat_lines(thread: &Thread, me: &str, width: u16, p: &ThemePalette) -> Vec<Line<'static>> {
+/// The inline context panel: the `x` overlay's content, kept in sync with
+/// the selected discussion. Wheel-scrollable; `x` still opens the overlay.
+fn render_side_context(frame: &mut Frame, area: Rect, app: &mut App) {
+    let p = app.theme.palette();
+    app.side_ctx_rect = Some(area);
+    match app.ensure_side_context() {
+        Some(cv) => render_context_body(frame, area, cv, &p),
+        None => frame.render_widget(bordered(" Context ".to_string(), &p), area),
+    }
+}
+
+fn chat_lines(
+    thread: &Thread,
+    me: &str,
+    known: &BTreeSet<&str>,
+    width: u16,
+    p: &ThemePalette,
+) -> Vec<Line<'static>> {
     let wrap_width = ((width as usize).saturating_mul(7) / 10).max(20);
     let mut lines: Vec<Line> = Vec::new();
 
-    let author = thread.author.as_str();
-    let who = if author == thread.assignee {
-        author.to_string()
-    } else {
-        format!("{} → {}", author, thread.assignee)
+    let who = match &thread.recipient {
+        Some(recipient) => format!("{} → {recipient}", thread.reporter),
+        None => thread.reporter.clone(),
     };
     lines.push(Line::from(vec![
-        kind_span(thread.kind, p),
+        label_span(thread, p),
         Span::raw(" "),
         Span::styled(
             format!("{}   {}", who, location(thread)),
@@ -528,9 +577,8 @@ fn chat_lines(thread: &Thread, me: &str, width: u16, p: &ThemePalette) -> Vec<Li
         lines.push(Line::default());
     };
 
-    push_message(author, &thread.body);
-    for reply in &thread.replies {
-        push_message(&reply.user, &reply.text);
+    for message in thread.messages(known) {
+        push_message(&message.user, &message.text);
     }
     lines
 }
@@ -697,7 +745,7 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
         match app.window {
             Window::Building => " ←/→ window · q quit",
             Window::Discussions => {
-                " ←/→ · ↑/↓ · r reply · x context · c complete · PgUp/Dn · ⏎ $EDITOR · q quit"
+                " ←/→ · ↑/↓ · r reply · a addressed/reopen · x context · c complete · PgUp/Dn · ⏎ $EDITOR · q quit"
             }
         }
     };

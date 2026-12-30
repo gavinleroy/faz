@@ -47,7 +47,7 @@ pub struct Ticked {
     pub log: bool,
     /// The watcher started, exited, or was rescheduled.
     pub status: bool,
-    /// A supervision error worth surfacing (e.g. a respawn failure).
+    /// An error worth surfacing (a failed respawn or rescan).
     pub error: Option<String>,
 }
 
@@ -86,15 +86,15 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn new(manifest: Option<Manifest>, root: PathBuf) -> Self {
-        let review = review::scan(&root);
+    pub fn new(manifest: Option<Manifest>, root: PathBuf) -> anyhow::Result<Self> {
+        let review = review::scan(&root)?;
         // Best-effort: no auto-rescan on platforms where watching fails.
         let (fs_watcher, fs_events) = match spawn_fs_watcher(&root) {
             Ok((w, rx)) => (Some(w), Some(rx)),
             Err(_) => (None, None),
         };
         let fs_ignore = build_gitignore(&root);
-        Self {
+        Ok(Self {
             root,
             manifest,
             review,
@@ -114,7 +114,7 @@ impl Engine {
             dirty_files: HashSet::new(),
             dirty_since: None,
             hold_rescan: false,
-        }
+        })
     }
 
     /// Spawn the watcher at the given PTY size. A no-op without a manifest
@@ -190,16 +190,17 @@ impl Engine {
     }
 
     /// Full re-scan of the project (manual `R`, post-`$EDITOR`).
-    pub fn rescan(&mut self) {
-        self.review = review::scan(&self.root);
+    pub fn rescan(&mut self) -> anyhow::Result<()> {
+        self.review = review::scan(&self.root)?;
+        Ok(())
     }
 
     /// Per-file splice — the cheap update after we know exactly which file
     /// changed (reply/complete write, or a settled notify event). Same call
     /// the auto-rescan tick uses, exposed so frontends can trigger it
     /// synchronously right after they've written to a file.
-    pub fn rescan_file(&mut self, rel: &Path) {
-        review::rescan_file(&mut self.review, &self.root, rel);
+    pub fn rescan_file(&mut self, rel: &Path) -> anyhow::Result<()> {
+        review::rescan_files(&mut self.review, &self.root, &[rel.to_path_buf()])
     }
 
     fn drain_watcher(&mut self, ticked: &mut Ticked) {
@@ -295,7 +296,11 @@ impl Engine {
                 continue;
             }
             // The ignore rules themselves changed: rebuild the matcher.
-            if rel == Path::new(".gitignore") || rel == Path::new(".fazignore") {
+            if rel == Path::new(".gitignore")
+                || review::IGNORE_FILES
+                    .iter()
+                    .any(|name| rel == Path::new(name))
+            {
                 self.fs_ignore = build_gitignore(&self.root);
             }
             self.dirty_files.insert(rel.to_path_buf());
@@ -315,8 +320,9 @@ impl Engine {
         {
             return;
         }
-        for rel in std::mem::take(&mut self.dirty_files) {
-            review::rescan_file(&mut self.review, &self.root, &rel);
+        let files: Vec<PathBuf> = self.dirty_files.drain().collect();
+        if let Err(err) = review::rescan_files(&mut self.review, &self.root, &files) {
+            ticked.error = Some(format!("rescan failed: {err:#}"));
         }
         self.dirty_since = None;
         ticked.review = true;
@@ -335,11 +341,13 @@ fn spawn_fs_watcher(
 }
 
 /// Gitignore matcher for rescan events, mirroring the initial scan's walker
-/// (which honors .gitignore and .fazignore natively). Root-level files only.
+/// (which honors these files natively). Root-level files only.
 fn build_gitignore(root: &Path) -> Gitignore {
     let mut builder = GitignoreBuilder::new(root);
     builder.add(root.join(".gitignore"));
-    builder.add(root.join(".fazignore"));
+    for name in review::IGNORE_FILES {
+        builder.add(root.join(name));
+    }
     builder.build().unwrap_or_else(|_| Gitignore::empty())
 }
 

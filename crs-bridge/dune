@@ -1,0 +1,12 @@
+(executable
+ (name faz_crs)
+ (public_name faz-crs)
+ (package faz-crs)
+ (libraries
+  crs.cr-comment
+  crs.crs-parser
+  file-rewriter
+  fpath
+  loc
+  volgo
+  yojson))

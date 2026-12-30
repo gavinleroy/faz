@@ -6,7 +6,9 @@ use serde::Serialize;
 
 use crate::core::engine::{Engine, WatcherStatus};
 use crate::core::group::{self, group_entries, ListEntry};
-use crate::core::review::{Kind, Orphan, Thread};
+use std::collections::BTreeSet;
+
+use crate::core::review::{Invalid, Priority, Status, Thread};
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -46,8 +48,8 @@ struct Group {
 #[serde(tag = "type", rename_all = "camelCase")]
 enum Entry {
     #[serde(rename_all = "camelCase")]
-    Orphan {
-        user: String,
+    Invalid {
+        problem: String,
         file: String,
         line: usize,
         title: String,
@@ -55,17 +57,23 @@ enum Entry {
     },
     #[serde(rename_all = "camelCase")]
     Thread {
-        kind: Kind,
-        author: String,
-        assignee: String,
+        /// The marker as written: `CR`, `CR-soon`, `XCR`, ...
+        label: &'static str,
+        /// Addressed: the marker is an XCR.
+        addressed: bool,
+        priority: Priority,
+        reporter: String,
+        recipient: Option<String>,
+        /// Names this CR in a mutation, with file and line.
+        digest: String,
         file: String,
         line: usize,
         title: String,
-        /// Your name is somewhere in this thread's markers.
+        /// You are named in the header.
         concerns: bool,
-        /// Only the owner or the assignee may complete.
+        /// Only the reporter or the recipient may complete.
         can_complete: bool,
-        /// Body first, then replies, in order.
+        /// The discussion, split by who wrote what.
         messages: Vec<Message>,
     },
 }
@@ -80,6 +88,7 @@ struct Message {
 pub fn build(engine: &Engine, identity: Option<&(String, String)>) -> Snapshot {
     let review = &engine.review;
     let me = review.me.as_str();
+    let known = review.known_users();
     let mut groups: Vec<Group> = Vec::new();
     for (label, entry) in group_entries(review) {
         if groups.last().map(|g| g.label.as_str()) != Some(label.as_str()) {
@@ -89,8 +98,8 @@ pub fn build(engine: &Engine, identity: Option<&(String, String)>) -> Snapshot {
             });
         }
         let entry = match entry {
-            ListEntry::Orphan(i) => orphan_entry(&review.orphans[i]),
-            ListEntry::Thread(i) => thread_entry(&review.threads[i], me),
+            ListEntry::Invalid(i) => invalid_entry(&review.invalid[i]),
+            ListEntry::Thread(i) => thread_entry(&review.threads[i], me, &known),
         };
         groups.last_mut().unwrap().entries.push(entry);
     }
@@ -133,9 +142,9 @@ fn watcher_info(engine: &Engine) -> WatcherInfo {
     }
 }
 
-fn orphan_entry(o: &Orphan) -> Entry {
-    Entry::Orphan {
-        user: o.user.clone(),
+fn invalid_entry(o: &Invalid) -> Entry {
+    Entry::Invalid {
+        problem: o.problem.clone(),
         file: o.file.display().to_string(),
         line: o.line,
         title: o.text.lines().next().unwrap_or("").to_string(),
@@ -143,30 +152,25 @@ fn orphan_entry(o: &Orphan) -> Entry {
     }
 }
 
-fn thread_entry(t: &Thread, me: &str) -> Entry {
-    let signed_in = !me.is_empty();
-    let mut messages = vec![Message {
-        user: t.author.clone(),
-        mine: signed_in && t.author == me,
-        html: md_html(&t.body),
-    }];
-    for r in &t.replies {
-        messages.push(Message {
-            user: r.user.clone(),
-            mine: signed_in && r.user == me,
-            html: md_html(&r.text),
-        });
-    }
+fn thread_entry(t: &Thread, me: &str, known: &BTreeSet<&str>) -> Entry {
+    let messages = t.messages(known).into_iter().map(|m| Message {
+        mine: !me.is_empty() && m.user == me,
+        html: md_html(&m.text),
+        user: m.user,
+    });
     Entry::Thread {
-        kind: t.kind,
-        author: t.author.clone(),
-        assignee: t.assignee.clone(),
+        label: t.label(),
+        addressed: t.status == Status::Xcr,
+        priority: t.priority(),
+        reporter: t.reporter.clone(),
+        recipient: t.recipient.clone(),
+        digest: t.digest.clone(),
         file: t.file.display().to_string(),
         line: t.line,
         title: t.body.lines().next().unwrap_or("").to_string(),
-        concerns: signed_in && t.concerns(me),
-        can_complete: signed_in && (t.author == me || t.assignee == me),
-        messages,
+        concerns: t.concerns(me),
+        can_complete: t.can_complete(me),
+        messages: messages.collect(),
     }
 }
 

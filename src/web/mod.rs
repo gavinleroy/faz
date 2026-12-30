@@ -52,7 +52,7 @@ impl Shared {
 
 pub fn run(manifest: Option<Manifest>, root: PathBuf, port: u16) -> anyhow::Result<()> {
     let identity = review::identity_source(&root).map(|(name, source)| (name, source.to_string()));
-    let mut engine = Engine::new(manifest, root);
+    let mut engine = Engine::new(manifest, root)?;
     engine.start_watcher(PTY_ROWS, PTY_COLS)?;
 
     let dist = std::env::var_os("FAZ_WEB_DIST").map(PathBuf::from);

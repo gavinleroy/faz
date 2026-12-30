@@ -6,35 +6,32 @@ use crate::core::review::ReviewState;
 /// One selectable row of the Discussions list, pointing into ReviewState.
 #[derive(Clone, Copy)]
 pub enum ListEntry {
-    Orphan(usize),
+    Invalid(usize),
     Thread(usize),
 }
 
-/// The unified Discussions list: Problems (orphan XCRs) first, then CRs
-/// grouped by *assignee* — your group first, the rest alphabetically.
-/// Threads arrive from the scanner ordered CR > CR-soon > CR-later.
+/// The unified Discussions list: Problems (comments crs can't parse) first,
+/// then CRs grouped by whose move it is — your group first, the rest
+/// alphabetically, CRs that name nobody last. Threads arrive from the scanner
+/// ordered by priority.
 pub fn group_entries(review: &ReviewState) -> Vec<(String, ListEntry)> {
     let me = review.me.as_str();
     let mut entries = Vec::new();
-    for (i, _) in review.orphans.iter().enumerate() {
-        entries.push(("Problems".to_string(), ListEntry::Orphan(i)));
+    for (i, _) in review.invalid.iter().enumerate() {
+        entries.push(("Problems".to_string(), ListEntry::Invalid(i)));
     }
-    let mut assignees: Vec<&str> = review.threads.iter().map(|t| t.assignee.as_str()).collect();
-    assignees.sort_unstable();
+    let is_me = |a: &Option<&str>| *a == Some(me) && !me.is_empty();
+    let mut assignees: Vec<Option<&str>> = review.threads.iter().map(|t| t.assignee()).collect();
+    assignees.sort_unstable_by_key(|a| (!is_me(a), a.is_none(), *a));
     assignees.dedup();
-    let yours = assignees
-        .iter()
-        .copied()
-        .filter(|a| *a == me && !me.is_empty());
-    let others = assignees.iter().copied().filter(|a| *a != me);
-    for user in yours.chain(others) {
-        let label = if user == me {
-            format!("{user} (you)")
-        } else {
-            user.to_string()
+    for assignee in assignees {
+        let label = match assignee {
+            Some(user) if user == me => format!("{user} (you)"),
+            Some(user) => user.to_string(),
+            None => "Unassigned".to_string(),
         };
         for (i, t) in review.threads.iter().enumerate() {
-            if t.assignee == user {
+            if t.assignee() == assignee {
                 entries.push((label.clone(), ListEntry::Thread(i)));
             }
         }
@@ -42,52 +39,51 @@ pub fn group_entries(review: &ReviewState) -> Vec<(String, ListEntry)> {
     entries
 }
 
-/// Threads needing you + problems: the header badge count.
+/// Threads naming you + problems: the header badge count.
 pub fn attention_count(review: &ReviewState) -> usize {
     let me = review.me.as_str();
-    review.orphans.len() + review.threads.iter().filter(|t| t.concerns(me)).count()
+    review.invalid.len() + review.threads.iter().filter(|t| t.concerns(me)).count()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::review::{test_thread, Invalid, ReviewState};
 
     #[test]
-    fn entries_group_by_assignee_yours_first_then_alphabetical() {
-        use crate::core::review::{Kind, Orphan, ReviewState, Thread};
-        use std::path::PathBuf;
-        let thread = |assignee: &str, kind: Kind| Thread {
-            kind,
-            assignee: assignee.into(),
-            author: assignee.into(),
-            file: PathBuf::from("f.rs"),
-            line: 1,
-            last_line: 1,
-            indent: String::new(),
-            leader: "//".into(),
-            body: "x".into(),
-            replies: vec![],
-        };
+    fn entries_group_by_assignee_yours_first_unassigned_last() {
         let review = ReviewState {
             me: "mia".into(),
-            // scanner order: kind precedence first
+            // scanner order: priority first
             threads: vec![
-                thread("zara", Kind::Cr),
-                thread("mia", Kind::Cr),
-                thread("alice", Kind::CrSoon),
-                thread("mia", Kind::CrLater),
+                test_thread("CR", "amy", None),
+                test_thread("CR", "amy", Some("zara")),
+                test_thread("CR", "amy", Some("mia")),
+                // Addressed: back to alice, whoever it was for.
+                test_thread("XCR", "alice", Some("zara")),
+                test_thread("CR-someday", "amy", Some("mia")),
             ],
-            orphans: vec![Orphan {
-                user: "bob".into(),
+            invalid: vec![Invalid {
+                problem: "p".into(),
                 text: "stray".into(),
-                file: PathBuf::from("f.rs"),
+                file: "f.rs".into(),
                 line: 9,
+                last_line: 9,
             }],
         };
-        let labels: Vec<String> = group_entries(&review).into_iter().map(|(s, _)| s).collect();
+        let labels = |r: &ReviewState| -> Vec<String> {
+            group_entries(r).into_iter().map(|(s, _)| s).collect()
+        };
         assert_eq!(
-            labels,
-            vec!["Problems", "mia (you)", "mia (you)", "alice", "zara"]
+            labels(&review),
+            [
+                "Problems",
+                "mia (you)",
+                "mia (you)",
+                "alice",
+                "zara",
+                "Unassigned"
+            ]
         );
 
         // No identity: no (you) group, everyone alphabetical.
@@ -95,7 +91,9 @@ mod tests {
             me: String::new(),
             ..review
         };
-        let labels: Vec<String> = group_entries(&anon).into_iter().map(|(s, _)| s).collect();
-        assert_eq!(labels, vec!["Problems", "alice", "mia", "mia", "zara"]);
+        assert_eq!(
+            labels(&anon),
+            ["Problems", "alice", "mia", "mia", "zara", "Unassigned"]
+        );
     }
 }

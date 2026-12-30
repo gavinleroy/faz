@@ -138,7 +138,7 @@ aside h2 {
   white-space: nowrap;
 }
 
-.entry .assignee {
+.entry .reporter {
   font-weight: 600;
 }
 
@@ -156,7 +156,7 @@ aside h2 {
   font-size: 0.8rem;
 }
 
-.kind.cr {
+.kind.now {
   color: var(--error);
 }
 
@@ -164,8 +164,12 @@ aside h2 {
   color: var(--warning);
 }
 
-.kind.later {
+.kind.someday {
   color: var(--info);
+}
+
+.kind.addressed {
+  color: var(--ok);
 }
 
 main {
@@ -311,7 +315,7 @@ button.danger:hover {
   padding: 1rem;
 }
 
-.orphan-info {
+.invalid-info {
   padding: 1rem;
   display: flex;
   flex-direction: column;

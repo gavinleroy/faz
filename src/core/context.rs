@@ -56,8 +56,8 @@ pub fn build_context_rows(
 }
 
 /// Context rows for the file holding the discussion at `active_line`:
-/// every thread in the file collapses to a marker; an orphan collapses
-/// only when it *is* the active discussion. Returns the rows and the
+/// every thread in the file collapses to a marker; an invalid CR collapses
+/// only when it *is* the active entry. Returns the rows and the
 /// index of the active marker.
 pub fn file_context(
     review: &ReviewState,
@@ -76,16 +76,16 @@ pub fn file_context(
                 t.line,
                 t.last_line,
                 t.line == active_line,
-                format!("{} {}", t.kind.label(), t.assignee),
+                format!("{} {}", t.label(), t.assignee().unwrap_or(&t.reporter)),
             )
         })
         .collect();
-    if let Some(o) = review
-        .orphans
+    if let Some(i) = review
+        .invalid
         .iter()
-        .find(|o| o.file == file && o.line == active_line)
+        .find(|i| i.file == file && i.line == active_line)
     {
-        ranges.push((o.line, o.line, true, format!("✗ XCR {} (orphan)", o.user)));
+        ranges.push((i.line, i.last_line, true, "✗ invalid CR".to_string()));
     }
     ranges.sort_by_key(|r| r.0);
     Ok(build_context_rows(&lines, &ranges))

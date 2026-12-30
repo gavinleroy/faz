@@ -14,41 +14,20 @@ Faz provides three things:
 
 ## Code Review
 
-Code review is done within project comments. A review item is a `CR` comment; faz finds them in any comment syntax (`//`, `#`, `%`, `--`, `;`, `/* */`, `<!-- -->`, …) — LaTeX's `%` included, so paper reviews work exactly like code reviews across every non-ignored text file in the project.
+Code review is done within project comments. A review item is a `CR` comment:
 
 ```rust
-// CR bob: fix the empty case before merging          ← bob wrote this; bob will address it
-// CR alice for bob: double-check the retry logic     ← alice raised it; bob must address it
-// CR-soon carol: extract this into a helper          ← a "soon to complete" task
-// CR-later dave: consider YAML support someday       ← lowest tier: ideas, future work
+// CR alice for bob: double-check the retry logic
 ```
 
-The writer always names themselves — there is no anonymous CR:
+The comment language is that of [**crs**](https://github.com/mbarbin/crs), which faz uses to parse and edit comments. **See the [crs README](https://github.com/mbarbin/crs#readme) for the syntax and how a review flows.** Faz adds only this:
 
-- **`CR <author>: <descr>`** — the writer is *both* author and assignee: a note to self, tracked like any other review item. A replacement for `TODO` comments. (It is a misuse of the syntax to write someone *else's* name here — to hand work to claude, gavin writes `CR gavin for claude:`, never `CR claude:`.)
-- **`CR <author> for <assignee>: <descr>`** — `<author>` raised it, `<assignee>` must address it. This is the review form, and a replacement for GitHub discussions; projects may disallow merging (or pushing to `main`) while `CR` comments remain.
-- **`CR-soon`** — like a `CR` but not an immediate bug; a "soon to complete" task that doesn't block.
-- **`CR-later`** — even lower precedence: feature requests, potential future architectural changes. Blocks nothing.
+- LaTeX `%` comments work too, so paper reviews work exactly like code reviews.
+- Every non-ignored text file is scanned, including files git doesn't track yet.
+- Comment text is **markdown**, rendered in the panel.
+- Completing a discussion (only its reporter or recipient may) deletes the comment: the code is the database, so a resolved review leaves nothing behind.
 
-**Replies** use `XCR`, written on the lines *directly below* the `CR` (or the previous reply), in the same comment style:
-
-```rust
-// CR alice for bob: the tokenizer mishandles escaped quotes
-// XCR bob: good catch — fixed in `unescape()`, can you re-check?
-// XCR alice: verified, works now.
-// XCR alice for carol: carol, does this affect your parser too?
-```
-
-- **`XCR <user>: <comment>`** — adds to the conversation.
-- **`XCR <user> for <target>: <comment>`** — additionally *pings* `<target>`, pulling the whole discussion into their attention list.
-
-Further rules:
-
-- A discussion is one `CR` plus the contiguous `XCR`s and continuation lines under it. Additional comment lines continue the previous entry's text.
-- Comment text is **markdown** — inline code, bold, lists, and code blocks all render in the panel.
-- Completing a discussion (only the owner or assignee may) deletes it from the source: the code is the database, so a resolved review leaves nothing behind.
-
-Notably, Faz is not enforcing anything within the code. It is merely *rendering* the information that is present within the code: the Discussions panel groups every discussion by its *assignee* — your group first, the others alphabetically, `CR` → `CR-soon` → `CR-later` within each — lets you read each discussion as a chat, reply, view the surrounding code, and complete — all without leaving the terminal. The panel updates live as files change.
+The Discussions panel groups every discussion by *whose move it is*, yours first. You can read each one as a chat, reply (`r`), mark it addressed or reopen it (`a`), view the surrounding code (`x`), and complete it (`c`), all without leaving the terminal. Comments that look like CRs but don't parse are listed under *Problems*. The panel updates live as files change.
 
 ### Reviewing as a Reader
 
@@ -68,7 +47,7 @@ faz review end       # commit "review" → push to origin → open the PR → re
 
 ### Who You Are
 
-Faz needs to know your username for three things: grouping the discussions that concern *you* (your assignee group, the `●` markers, and the attention badge), signing the `XCR` replies you send from the panel, and deciding whether you may complete a discussion. There is no account and no login — your identity is resolved from the environment, first match wins:
+Faz needs to know your username for three things: grouping the discussions that concern *you* (your own group, the `●` markers, and the attention badge), signing the replies you send from the panel, and deciding whether you may complete a discussion. There is no account and no login — your identity is resolved from the environment, first match wins:
 
 1. **`FAZ_USER`** — the explicit override, for scripts, CI, or when the guesses below are wrong.
 2. **`git config github.user`** — the conventional git key for declaring your GitHub username.
@@ -101,7 +80,7 @@ nix develop -c faz web        # prints (and opens) http://127.0.0.1:<port>/?toke
 faz web --port 7343           # fixed port — what the vite dev proxy expects
 ```
 
-Everything the TUI does is here: discussions grouped by assignee with the attention dots and the ●N badge, markdown chat bubbles, replying (⌘⏎/Ctrl⏎ sends), completing (owner or assignee only, with a confirm), the read-only code context, and the watcher's output — all streaming live over a WebSocket, so the panel follows your editor exactly like the TUI does. It works in manifest-less repos too (review-only), and both frontends drive the same engine underneath.
+Everything the TUI does is here: discussions grouped by whose move it is with the attention dots and the ●N badge, markdown chat bubbles, replying (⌘⏎/Ctrl⏎ sends), marking addressed, completing (reporter or recipient only, with a confirm), the read-only code context, and the watcher's output — all streaming live over a WebSocket, so the panel follows your editor exactly like the TUI does. It works in manifest-less repos too (review-only), and both frontends drive the same engine underneath.
 
 Two deliberate differences from the TUI:
 
@@ -155,7 +134,7 @@ devShells.${sys}.default = faz.lib.${sys}.mkFazShell {
 Three files appear, each with a commit reminder (re-entries are silent; locally edited copies are never overwritten, you get a drift note instead):
 
 - **`.github/workflows/faz-review-bot.yml`** — on `review-*` PRs, everyone `faz status` names is requested as a reviewer (the PR author filtered out; non-collaborators get an @-mention comment instead).
-- **`.github/workflows/faz-gate.yml`** — every PR runs `faz status`; open `CR`s or orphan `XCR`s are a red X. `CR-soon`/`CR-later` never block.
+- **`.github/workflows/faz-gate.yml`** — every PR runs `faz status`; open `CR`s, `XCR`s, and invalid CRs are a red X. `CR-soon`/`CR-someday` never block.
 - **`.github/faz-ruleset.json`** — workflows can't *prevent* pushes, so direct-push protection is a repository ruleset targeting the default branch (whatever its name): changes must arrive as PRs and `faz-gate` must be green. Nobody applies it by hand: the hook retries on every shell entry and succeeds the first time an entrant has all three of a GitHub remote, a `gh` login, and admin rights — anything missing is skipped silently until next time. Success is stamped per-clone in `.git/`, after which entries make no network calls. If the API refuses (usually: you're not an admin), the hook prints the manual fallback:
 
 ```sh
@@ -164,7 +143,7 @@ gh api repos/{owner}/{repo}/rulesets --method POST --input .github/faz-ruleset.j
 
 The raw templates are also exported (`reviewBotWorkflow`, `fazGateWorkflow`, `fazRuleset`) if you'd rather copy by hand — they live as plain files under [`gh/`](gh/) in the faz repo.
 
-**A Claude skill ships too.** So that an AI agent working in the repo participates in review correctly — reads the `CR`s addressed to it, replies with `XCR`, writes new `CR`s with the right syntax, and never resolves a discussion or strips a `CR` to force a green build (both are humans' calls) — faz materializes a Claude Code skill at `.claude/skills/faz-cr/SKILL.md` and adds it to `.fazignore` (its example markers aren't real reviews). It's the same install-if-missing / warn-on-drift / never-clobber treatment as the GitHub files; the raw template is exported as `fazSkill` and lives under [`skill/`](skill/).
+**A Claude skill ships too.** So that an AI agent working in the repo participates in review correctly — reads the `CR`s addressed to it, replies inside the comment and marks it `XCR`, writes new `CR`s with the right syntax, and never resolves a discussion or strips a `CR` to force a green build (both are humans' calls) — faz materializes a Claude Code skill at `.claude/skills/faz-cr/SKILL.md` and adds it to `.fazignore` (its example markers aren't real reviews). It's the same install-if-missing / warn-on-drift / never-clobber treatment as the GitHub files; the raw template is exported as `fazSkill` and lives under [`skill/`](skill/).
 
 ```nix
 shellHook = faz.lib.${sys}.installClaudeSkill;    # skill only
@@ -180,15 +159,17 @@ Per-person preferences stay out of the shared config: `FAZ_USER` overrides your 
 
 ## Nice to Haves
 
-**The Faz invariant**: `CR`s should never get committed to `main` — they are resolved during code review. `faz status` is the gate for CI and merge hooks: it exits non-zero while `CR`s (or misplaced `XCR`s) remain, and reports who must act:
+**The Faz invariant**: `CR`s should never get committed to `main` — they are resolved during code review. `faz status` is the gate for CI and merge hooks: it exits non-zero while `CR`s, `XCR`s, or comments that don't parse remain, and reports who must act:
 
 ```sh
 $ faz status
-open reviews: 3 (2 CR, 1 orphan XCR)
+open reviews: 3 (2 CR, 1 XCR, 0 invalid)
   bob: 2
   carol: 1
 $ echo $?
 1
 ```
 
-The `<user>: <n>` lines are stable for scripting, and `faz status --json` emits `{"open":3,"cr":2,"orphans":1,"actions":{"bob":2,"carol":1}}` for bots. `CR-soon` and `CR-later` never block and are not reported. Files that merely *document* the syntax (like this README) are excluded from scanning via a `.fazignore` file (gitignore syntax).
+The `<user>: <n>` lines are stable for scripting, and `faz status --json` emits `{"open":3,"cr":2,"xcr":1,"invalid":0,"actions":{"bob":2,"carol":1}}` for bots. An unassigned `CR` blocks without naming anyone. `CR-soon` and `CR-someday` never block and are not reported. Exit code 2 means the check itself failed. Files that merely *document* the syntax (like this README) are excluded from scanning via a `.fazignore` file (gitignore syntax); crs's own `.crs-ignore` files are honored too.
+
+The upstream `crs` command, pinned to the version faz parses with, is `nix run github:gavinleroy/faz#crs`.

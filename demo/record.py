@@ -38,14 +38,16 @@ PARSER_RS = '''pub fn parse(input: &str) -> Vec<Token> {
 
 // CR alice for gavinleroy: the tokenizer mishandles **escaped** quotes inside
 //   string literals — `"say \\"hi\\""` splits at the inner quote.
-// XCR gavinleroy: good catch — fixed in `unescape()`, can you re-check?
-// XCR alice: verified, works now. one nit: add a test for `\\n` while
+//
+// gavinleroy: good catch — fixed in `unescape()`, can you re-check?
+//
+// alice: verified, works now. one nit: add a test for `\\n` while
 //   you're in there.
 pub fn unescape(raw: &str) -> String {
     raw.replace("\\\\\\"", "\\"")
 }
 
-// CR gavinleroy: remove the legacy `--compat` flag before 1.0
+// CR gavinleroy for gavinleroy: remove the legacy `--compat` flag before 1.0
 pub fn compat_mode() -> bool {
     std::env::var("COMPAT").is_ok()
 }
@@ -53,9 +55,9 @@ pub fn compat_mode() -> bool {
 
 LIB_RS = '''mod parser;
 
-// CR bob: consider caching parse results between runs
-// XCR bob for gavinleroy: gavin, does caching conflict with the
-//   auto-rescan design? you know that code best.
+// XCR bob for gavinleroy: consider caching parse results between runs
+//
+// gavinleroy: done — keyed on the file's mtime.
 pub fn process(input: &str) -> usize {
     parser::parse(input).len()
 }
@@ -63,10 +65,10 @@ pub fn process(input: &str) -> usize {
 // CR-soon alice: benchmark against serde_json before we brag in the README
 pub fn bench_hook() {}
 
-// CR-later bob: someday support YAML frontmatter too
+// CR-someday bob: support YAML frontmatter too
 pub struct Config;
 
-// XCR carol: lost reply — where did the CR above me go?
+// CR: carol forgot to sign this one
 pub fn tail() {}
 '''
 

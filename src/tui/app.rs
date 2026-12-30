@@ -9,6 +9,7 @@ use ratatui::crossterm::event::{
 };
 use ratatui::crossterm::terminal::supports_keyboard_enhancement;
 use ratatui::crossterm::ExecutableCommand;
+use ratatui::layout::{Position, Rect};
 use ratatui::style::Style;
 use ratatui::DefaultTerminal;
 use ratatui_textarea::{Input, TextArea, WrapMode};
@@ -48,7 +49,7 @@ pub struct App {
     pub theme: Theme,
     /// Selection into `disc_entries()` (problems + threads, grouped).
     pub disc_sel: usize,
-    /// Some(editor) while composing an XCR reply in the Discussions window.
+    /// Some(editor) while composing a reply in the Discussions window.
     /// A real text editor: cursor movement, soft word-wrap, multi-line
     /// (plain Enter inserts a newline; only modified Enter sends).
     pub compose: Option<TextArea<'static>>,
@@ -63,6 +64,13 @@ pub struct App {
     pub theme_picker: Option<(usize, ThemeName)>,
     /// Some while the read-only code-context overlay is open (`x`).
     pub context_view: Option<ContextView>,
+    /// The inline context panel (wide Discussions layouts): cached so the
+    /// file isn't re-read every frame, rebuilt when the selection or the
+    /// review state changes.
+    pub side_context: Option<ContextView>,
+    side_context_key: Option<(PathBuf, usize)>,
+    /// Where the inline context panel was last drawn — routes wheel events.
+    pub side_ctx_rect: Option<Rect>,
     /// Thread index awaiting complete-confirmation (`c` pressed once).
     pending_complete: Option<usize>,
     pub notice: Option<String>,
@@ -70,9 +78,9 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(manifest: Option<Manifest>, root: PathBuf, theme: Theme) -> Self {
-        Self {
-            engine: Engine::new(manifest, root),
+    pub fn new(manifest: Option<Manifest>, root: PathBuf, theme: Theme) -> anyhow::Result<Self> {
+        Ok(Self {
+            engine: Engine::new(manifest, root)?,
             window: Window::Discussions,
             theme,
             disc_sel: 0,
@@ -82,10 +90,13 @@ impl App {
             enhanced_keys: false,
             theme_picker: None,
             context_view: None,
+            side_context: None,
+            side_context_key: None,
+            side_ctx_rect: None,
             pending_complete: None,
             notice: None,
             should_quit: false,
-        }
+        })
     }
 
     pub fn run(mut self, terminal: &mut DefaultTerminal) -> anyhow::Result<()> {
@@ -106,6 +117,7 @@ impl App {
                 // Entries may have moved; a pending confirmation must not
                 // fire on a different thread than the one it was armed for.
                 self.pending_complete = None;
+                self.invalidate_side_context();
                 let len = self.disc_entries().len();
                 self.disc_sel = self.disc_sel.min(len.saturating_sub(1));
             }
@@ -170,6 +182,17 @@ impl App {
                 cv.scroll.saturating_add(3)
             };
             return;
+        }
+        // Wheel over the inline context panel scrolls it, not the chat.
+        if let (Some(rect), Some(cv)) = (self.side_ctx_rect, self.side_context.as_mut()) {
+            if rect.contains(Position::new(mouse.column, mouse.row)) {
+                cv.scroll = if up {
+                    cv.scroll.saturating_sub(3)
+                } else {
+                    cv.scroll.saturating_add(3)
+                };
+                return;
+            }
         }
         match self.window {
             Window::Discussions => self.scroll_chat_lines(if up { 3 } else { -3 }),
@@ -267,8 +290,8 @@ impl App {
             KeyCode::PageUp if self.window == Window::Discussions => self.scroll_chat(1),
             KeyCode::PageDown if self.window == Window::Discussions => self.scroll_chat(-1),
             KeyCode::Char('R') => {
-                self.rescan();
                 self.notice = Some("rescanned".to_string());
+                self.rescan();
             }
             KeyCode::Char('t') => {
                 let all = ThemeName::all();
@@ -276,7 +299,7 @@ impl App {
                 self.theme_picker = Some((current, self.theme.name));
             }
             KeyCode::Char('r') if self.window == Window::Discussions => {
-                // Only threads take replies; orphans get fixed in the editor.
+                // Only threads take replies; invalid CRs get fixed in the editor.
                 if self.engine.review.me.is_empty() {
                     self.notice =
                         Some("no identity — set FAZ_USER or `git config github.user`".to_string());
@@ -293,6 +316,7 @@ impl App {
                     self.request_complete();
                 }
             }
+            KeyCode::Char('a') if self.window == Window::Discussions => self.toggle_status(),
             KeyCode::Char('x') if self.window == Window::Discussions => self.open_context(),
             KeyCode::Char('e') | KeyCode::Enter => {
                 if let Some((file, line)) = self.jump_target() {
@@ -304,7 +328,7 @@ impl App {
     }
 
     /// First `c`: permission check, then arm the confirmation. Only the
-    /// thread's owner or its assignee may complete a CR.
+    /// thread's reporter or its recipient may complete a CR.
     fn request_complete(&mut self) {
         let Some(thread) = self
             .selected_thread()
@@ -313,13 +337,8 @@ impl App {
             return;
         };
         let me = self.engine.review.me.as_str();
-        let allowed = thread.assignee == me || thread.author == me;
-        if !allowed {
-            let owner = thread.author.clone();
-            self.notice = Some(format!(
-                "only {} or {} can complete this CR",
-                owner, thread.assignee
-            ));
+        if !thread.can_complete(me) {
+            self.notice = Some(thread.complete_refusal());
             return;
         }
         self.pending_complete = Some(self.disc_sel);
@@ -339,14 +358,52 @@ impl App {
         };
         match review::complete_thread(&self.engine.root, &thread) {
             Ok(()) => {
-                self.rescan_file(&thread.file);
                 self.notice = Some(format!(
                     "completed — removed from {}",
                     thread.file.display()
                 ));
+                self.rescan_file(&thread.file);
             }
             Err(err) => self.notice = Some(format!("complete failed: {err}")),
         }
+    }
+
+    /// `a`: CR -> XCR once it's addressed (the reporter's move), and back.
+    fn toggle_status(&mut self) {
+        if self.engine.review.me.is_empty() {
+            self.notice =
+                Some("no identity — set FAZ_USER or `git config github.user`".to_string());
+            return;
+        }
+        let Some(thread) = self
+            .selected_thread()
+            .and_then(|i| self.engine.review.threads.get(i).cloned())
+        else {
+            return;
+        };
+        match review::toggle_status(&self.engine.root, &thread) {
+            Ok(status) => {
+                self.notice = Some(match status {
+                    review::Status::Xcr => {
+                        format!("addressed — back to {} as an XCR", thread.reporter)
+                    }
+                    review::Status::Cr => "reopened as a CR".to_string(),
+                });
+                self.rescan_file(&thread.file);
+                self.select(&thread.file, thread.line);
+            }
+            Err(err) => self.notice = Some(format!("status change failed: {err}")),
+        }
+    }
+
+    /// Follow a discussion that an edit moved to another group.
+    fn select(&mut self, file: &std::path::Path, line: usize) {
+        let threads = &self.engine.review.threads;
+        let found = self.disc_entries().iter().position(|(_, e)| match e {
+            ListEntry::Thread(i) => threads[*i].file == file && threads[*i].line == line,
+            ListEntry::Invalid(_) => false,
+        });
+        self.disc_sel = found.unwrap_or(self.disc_sel);
     }
 
     /// A themed editor for drafting replies (markdown is just text here).
@@ -367,7 +424,7 @@ impl App {
         self.engine.set_hold_rescan(false);
     }
 
-    /// Write the drafted XCR into the source file under the thread.
+    /// Write the drafted reply into the thread's comment.
     fn send_reply(&mut self) {
         let Some(editor) = &self.compose else { return };
         let draft = editor.lines().join("\n");
@@ -386,8 +443,8 @@ impl App {
         match review::append_reply(&self.engine.root, &thread, &me, &draft) {
             Ok(()) => {
                 self.close_compose();
-                self.rescan_file(&thread.file);
                 self.notice = Some("reply added".to_string());
+                self.rescan_file(&thread.file);
             }
             // Keep the draft so the text isn't lost on a failed write.
             Err(err) => self.notice = Some(format!("reply failed: {err}")),
@@ -419,7 +476,7 @@ impl App {
 
     /// Open the read-only code-context overlay for the selected entry:
     /// the file's code with every discussion collapsed to an icon marker.
-    /// Works for orphans too — their line becomes the active marker.
+    /// Works for invalid CRs too — their line becomes the active marker.
     fn open_context(&mut self) {
         let Some((file, line)) = self.jump_target() else {
             return;
@@ -436,6 +493,34 @@ impl App {
             }
             Err(err) => self.notice = Some(format!("cannot read {}: {err}", file.display())),
         }
+    }
+
+    /// The inline context panel for the current selection (wide Discussions
+    /// layouts). Rebuilds only when the target discussion changes; None when
+    /// nothing is selected or the file cannot be read.
+    pub fn ensure_side_context(&mut self) -> Option<&mut ContextView> {
+        let key = self.jump_target()?;
+        if self.side_context_key.as_ref() != Some(&key) {
+            self.invalidate_side_context();
+            let (rows, active_row) =
+                context::file_context(&self.engine.review, &self.engine.root, &key.0, key.1)
+                    .ok()?;
+            self.side_context = Some(ContextView {
+                title: format!(" Context: {} ", key.0.display()),
+                rows,
+                scroll: usize::MAX, // centered on first render
+                active_row,
+                view_height: 0,
+            });
+            self.side_context_key = Some(key);
+        }
+        self.side_context.as_mut()
+    }
+
+    /// Drop the cached inline context (the review state changed under it).
+    fn invalidate_side_context(&mut self) {
+        self.side_context = None;
+        self.side_context_key = None;
     }
 
     /// Move the theme-picker selection, live-previewing the theme.
@@ -472,8 +557,8 @@ impl App {
                 let t = self.engine.review.threads.get(*i)?;
                 Some((t.file.clone(), t.line))
             }
-            (_, ListEntry::Orphan(i)) => {
-                let o = self.engine.review.orphans.get(*i)?;
+            (_, ListEntry::Invalid(i)) => {
+                let o = self.engine.review.invalid.get(*i)?;
                 Some((o.file.clone(), o.line))
             }
         }
@@ -504,18 +589,23 @@ impl App {
     }
 
     fn rescan(&mut self) {
-        self.engine.rescan();
+        if let Err(err) = self.engine.rescan() {
+            self.notice = Some(format!("rescan failed: {err:#}"));
+        }
         self.after_rescan();
     }
 
     /// Per-file variant: cheaper than a full walk when we know exactly which
     /// file changed (post-reply, post-complete).
     fn rescan_file(&mut self, rel: &std::path::Path) {
-        self.engine.rescan_file(rel);
+        if let Err(err) = self.engine.rescan_file(rel) {
+            self.notice = Some(format!("rescan failed: {err:#}"));
+        }
         self.after_rescan();
     }
 
     fn after_rescan(&mut self) {
+        self.invalidate_side_context();
         let len = self.disc_entries().len();
         self.disc_sel = self.disc_sel.min(len.saturating_sub(1));
         self.chat_scroll = 0;

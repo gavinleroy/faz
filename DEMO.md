@@ -4,7 +4,9 @@
 
 *(41-second tour; also available as [demo/demo.mp4](demo/demo.mp4) and the raw
 [asciinema cast](demo/demo.cast). Everything below is a real frame from that
-session — faz driving a small Rust project, identity `gavinleroy`.)*
+session — faz driving a small Rust project, identity `gavinleroy`. The
+recording predates faz's switch to [crs](https://github.com/mbarbin/crs), so
+its comments still show the old syntax; the text below is current.)*
 
 ## 1. The CR system: code review that lives in the code
 
@@ -13,33 +15,31 @@ Faz doesn't have a database, a web UI, or a sync protocol. A code review is
 syntax:
 
 ```rust
-// CR alice: fix this bound check                  ← alice wrote it; alice will address it
-// CR alice for bob: please double-check my math   ← alice raised it, bob must address it
+// CR alice: fix this bound check                  ← alice reported it; assigned to nobody
+// CR alice for bob: please double-check my math   ← alice reported it, bob must address it
 // CR-soon carol: extract this into a helper       ← lower urgency, doesn't block
-// CR-later dave: someday, YAML support            ← lowest tier: ideas, future work
+// CR-someday dave: YAML support                   ← lowest tier: ideas, future work
 ```
 
-**Replies** are `XCR` comments on the lines *directly below* a CR, in the same
-comment style. A reply can *ping* someone with the `for` clause, pulling them
-into the discussion:
+**Answers** are paragraphs inside the same comment, opened by their author's
+name. Once the recipient has addressed a CR, its marker becomes `XCR`, and it is
+the reporter's turn again:
 
 ```rust
-// CR bob: consider caching parse results between runs
-// XCR bob for gavinleroy: gavin, does caching conflict with
-//   the auto-rescan design? you know that code best.
+// XCR bob for gavinleroy: consider caching parse results between runs
+//
+// gavinleroy: done — keyed on the file's mtime.
 ```
 
-Rules faz enforces by rendering (never by blocking):
+Rules faz follows (the language is crs's, see the [crs README](https://github.com/mbarbin/crs#readme)):
 
-- A thread is one CR plus the XCRs and continuation lines contiguously under
-  it. Comment text is **markdown** — line structure is preserved, prose flows.
-- An XCR with a blank line or code above it is a **bug** — faz refuses to
-  guess where it belongs and flags it under *Problems* instead.
-- The writer always names themselves: `CR alice:` means alice is both author
-  and assignee (a tracked note-to-self); handing work to someone else is
-  always the two-name form. Identity: `FAZ_USER` > `git config github.user` >
-  the gh CLI login > `git config user.name` — never `$USER`; check yours
-  with `faz whoami`.
+- A thread is one comment. Its text is **markdown** — line structure is
+  preserved, prose flows.
+- A comment that looks like a CR but doesn't parse is flagged under *Problems*
+  instead of being ignored.
+- The writer always names themselves first; handing work to someone is the
+  two-name form. Identity: `FAZ_USER` > `git config github.user` > the gh CLI
+  login > `git config user.name` — never `$USER`; check yours with `faz whoami`.
 
 ## 2. The Discussions panel
 
@@ -48,11 +48,11 @@ Discussions: one list, grouped by *who needs to act*.
 
 ![the grouped list](demo/01-list.png)
 
-Top to bottom: **Problems** (carol's orphaned XCR, in red), then one group per
-*assignee* — yours first, labeled `gavinleroy (you)`, the rest alphabetically —
-always ordered `CR` → `CR-soon` → `CR-later` within a group. Warning-colored
-`●` dots mark every thread that concerns you and follow it into other groups
-(bob's caching thread carries a dot because his reply pinged gavinleroy). The
+Top to bottom: **Problems** (comments that don't parse, in red), then one group per
+person whose move it is — yours first, labeled `gavinleroy (you)`, the rest
+alphabetically, unassigned ones last — always ordered `CR`/`XCR` → `CR-soon` →
+`CR-someday` within a group. Warning-colored
+`●` dots mark every thread that concerns you and follow it into other groups. The
 header carries the `●4` attention badge, and the panel title shows who faz
 thinks you are.
 
@@ -69,13 +69,15 @@ lists — using the active theme's palette.
 `r` opens a real editor under the chat (cursor keys, soft wrap, multi-line —
 plain Enter is a newline). Only a *modified* Enter sends (Shift/Cmd where the
 terminal supports it, Alt+Enter everywhere), so a draft can't be fat-fingered
-into the code. The reply is written into the source file as a proper `XCR`
-comment, and the chat updates:
+into the code. The reply is written into the source file as a new
+paragraph of the comment, and the chat updates:
 
 ![the sent reply, written back into the source](demo/03-sent.png)
 
-That bubble now exists as `// XCR gavinleroy: Done — test for`\n`added…`
-in `src/parser.rs` — grep for it, it's just a comment.
+That bubble now exists as a `// gavinleroy: Done — …` paragraph in
+`src/parser.rs` — grep for it, it's just a comment.
+
+`a` marks the CR as addressed (`CR` becomes `XCR`), or reopens it.
 
 ### Seeing the code a discussion is about
 
@@ -90,8 +92,7 @@ stays `$EDITOR`'s job (`e` or Enter jumps there, at the right line).
 ### Completing a discussion
 
 `c` (twice — it deletes source lines, so it asks) removes the whole thread
-from the code: marker, continuations, replies. Only the thread's owner or
-assignee may complete it. After completing the `--compat` thread, the list
+from the code. Only the thread's reporter or recipient may complete it. After completing the `--compat` thread, the list
 re-renders and the badge drops to `●3`:
 
 ![after completing a thread](demo/06-completed.png)

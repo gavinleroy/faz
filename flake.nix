@@ -18,6 +18,10 @@
         pkgs = nixpkgs.legacyPackages.${system};
         inherit (pkgs) lib;
 
+        # The CR language comes from crs (OCaml, not in nixpkgs): faz-crs is
+        # the bridge executable faz runs to parse and edit CR comments.
+        inherit (pkgs.callPackage ./nix/crs.nix { }) crs faz-crs;
+
         faz-unwrapped = pkgs.rustPlatform.buildRustPackage {
           pname = "faz";
           version = "0.1.0";
@@ -31,6 +35,8 @@
           };
           cargoLock.lockFile = ./Cargo.lock;
           strictDeps = true;
+          # Baked in at compile time, so even the unwrapped binary works.
+          env.FAZ_CRS_BUILTIN = lib.getExe faz-crs;
           meta.mainProgram = "faz";
         };
 
@@ -168,8 +174,8 @@
         #
         #   faz-review-bot.yml — on review-* PRs, request reviewers from
         #     `faz status --json` (author filtered, @-mention fallback).
-        #   faz-gate.yml — every PR runs `faz status`; open CRs or orphan
-        #     XCRs are a red X. CR-soon/CR-later never block, by design.
+        #   faz-gate.yml — every PR runs `faz status`; open CRs,
+        #     XCRs, and invalid CRs are a red X. CR-soon/CR-someday never block.
         #   faz-ruleset.json — workflows cannot *prevent* pushes; the repo
         #     ruleset targets ~DEFAULT_BRANCH: PRs only, faz-gate required.
         reviewBotWorkflow = pkgs.writeText "faz-review-bot.yml" (
@@ -301,6 +307,9 @@
           # The built SPA on its own — `nix build .#web` (and the target
           # for resolving the pnpmDeps hash).
           web = webDist;
+          # Upstream's own CLI (`crs grep`, GitHub annotations, ...), the same
+          # version faz parses with.
+          inherit crs faz-crs;
           # `nix run .#dogfood` — faz configured for developing faz itself.
           dogfood = buildFazProject {
             name = "faz-dev";
@@ -333,13 +342,19 @@
           default = mkFazShell {
             name = "faz";
             watcher = "cargo watch -x check";
-            packages = rustToolchain ++ webToolchain;
+            packages = rustToolchain ++ webToolchain ++ [ faz-crs ];
             FAZ_WEB_DIST = "${webDist}";
+            # Keep dev builds in /tmp so long-idle checkouts don't hoard disk;
+            # macOS purges /tmp entries unused for a few days.
+            CARGO_TARGET_DIR = "/tmp/faz-target";
             shellHook = installPrecommit;
           };
           # Escape hatch: plain toolchain, usable even when faz (or the
           # SPA build) is broken — so no webDist reference here.
-          bootstrap = pkgs.mkShell { packages = rustToolchain ++ webToolchain; };
+          bootstrap = pkgs.mkShell {
+            packages = rustToolchain ++ webToolchain ++ [ faz-crs ];
+            CARGO_TARGET_DIR = "/tmp/faz-target";
+          };
         };
 
         checks = {

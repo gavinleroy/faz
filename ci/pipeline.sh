@@ -7,7 +7,9 @@
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-FAZ_URL="${FAZ_URL:-git+file://$ROOT}"
+# shallow=1: actions/checkout makes a shallow clone, which Nix otherwise
+# refuses to lock ("'revCount' is not available").
+FAZ_URL="${FAZ_URL:-git+file://$ROOT?shallow=1}"
 SYS="$(nix eval --impure --raw --expr builtins.currentSystem)"
 WORK="$(mktemp -d)"
 trap '[ -n "${web_pid:-}" ] && kill "$web_pid" 2>/dev/null; rm -rf "$WORK"' EXIT
@@ -64,8 +66,24 @@ if nix develop -c faz status > status.out 2>&1; then
 fi
 grep -q '  bob: 1' status.out || die "status should name bob: $(cat status.out)"
 nix develop -c faz status --json > status.json || true
-jq -e '.cr == 1 and .orphans == 0 and .actions.bob == 1' status.json > /dev/null \
+jq -e '.cr == 1 and .invalid == 0 and .actions.bob == 1' status.json > /dev/null \
   || die "unexpected json: $(cat status.json)"
+
+step "gate: an addressed CR (XCR) still blocks, on its reporter"
+printf '// X%s alice for bob: pipeline gate check\nfn main() {}\n' CR > notes.rs
+nix develop -c faz status --json > status.json || true
+jq -e '.xcr == 1 and .actions == {alice: 1}' status.json > /dev/null \
+  || die "unexpected json: $(cat status.json)"
+
+step "gate: a CR crs can't parse blocks and says why"
+printf '// %s-later alice: old tier\nfn main() {}\n' CR > notes.rs
+if nix develop -c faz status > status.out 2>&1; then die "an invalid CR must block"; fi
+grep -q 'notes.rs:1: .*CR-someday' status.out || die "should explain: $(cat status.out)"
+
+step "gate: a broken parser fails the gate"
+if FAZ_CRS=/nonexistent nix develop -c faz status > status.out 2>&1; then
+  die "status must not pass when it cannot parse"
+fi
 
 step "gate: resolving the CR unblocks"
 rm notes.rs
@@ -91,21 +109,32 @@ code="$(curl -s -o /dev/null -w '%{http_code}' "$base/api/state")"
 
 step "web: state lists the CR"
 curl -fsS -H "x-faz-token: $token" "$base/api/state" > state.json || die "state failed"
-jq -e '[.groups[].entries[]] | any(.type == "thread" and .assignee == "ci")' state.json \
+jq -e '[.groups[].entries[]] | any(.type == "thread" and .recipient == "ci")' state.json \
   > /dev/null || die "state should contain ci's thread: $(cat state.json)"
 jq -e '.identity.name == "ci"' state.json > /dev/null || die "identity should be ci"
 
-step "web: reply writes an XCR into the source"
+# Mutations name the CR by file, line, and digest; every edit changes the digest.
+thread_key() {
+  curl -fsS -H "x-faz-token: $token" "$base/api/state" \
+    | jq -c '[.groups[].entries[]][0] | {file, line, digest}'
+}
+
+step "web: reply continues the discussion inside the comment"
 curl -fsS -X POST -H "x-faz-token: $token" -H 'content-type: application/json' \
-  -d '{"file":"notes.rs","line":1,"kind":"CR","assignee":"ci","text":"ack from the web"}' \
+  -d "$(thread_key | jq -c '. + {text: "ack from the web"}')" \
   "$base/api/reply" || die "reply failed"
-grep -q '// XCR ci: ack from the web' notes.rs || die "reply not written: $(cat notes.rs)"
+grep -q '^// ci: ack from the web' notes.rs || die "reply not written: $(cat notes.rs)"
+
+step "web: toggle marks the CR as addressed"
+curl -fsS -X POST -H "x-faz-token: $token" -H 'content-type: application/json' \
+  -d "$(thread_key)" "$base/api/toggle" || die "toggle failed"
+grep -q '^// XCR alice for ci: web smoke' notes.rs || die "not an XCR: $(cat notes.rs)"
 
 step "web: complete deletes the discussion"
 curl -fsS -X POST -H "x-faz-token: $token" -H 'content-type: application/json' \
-  -d '{"file":"notes.rs","line":1,"kind":"CR","assignee":"ci"}' \
+  -d "$(thread_key)" \
   "$base/api/complete" || die "complete failed"
-grep -q 'CR alice' notes.rs && die "thread not removed: $(cat notes.rs)"
+grep -q 'alice' notes.rs && die "thread not removed: $(cat notes.rs)"
 grep -q 'fn main' notes.rs || die "code around the thread must survive"
 
 kill "$web_pid" && wait "$web_pid" 2>/dev/null
